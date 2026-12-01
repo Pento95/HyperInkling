@@ -1,4 +1,4 @@
-From 9115f5182842131d3c6ccb60b40dd8555cdd471f Mon Sep 17 00:00:00 2001
+From fafbe494306c11d30f3032880f1ac7d414be5c84 Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 15:04:49 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -76,8 +76,9 @@ Inkling 2 DFlash2 drafts):
   tool block to JSON, and to the parameter schemas when a tool is strict;
   reasoning and text stay free, except that a required or named tool_choice
   leaves only reasoning and calls, and parallel_tool_calls=false stops at one.
-  The call's name is one of the request's tools. Arguments after a misplaced
-  brace are returned whole instead of cut there.
+  The name stays free (unless a tool is strict): the model names the tool
+  in the block header first, so an undeclared one reaches the client.
+  Arguments after a misplaced brace are returned whole instead of cut there.
 - Serving, after HyperQwen: --api-key guards every path but /health,
   /ping, /load, /version (auth-deny-default); stall sentinel
   (VLLM_ENGINE_STALL_SENTINEL_S, engine-stall-sentinel); continuous usage
@@ -120,7 +121,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/quant_config.py          |  14 +-
  vllm/models/inkling2/speculator.py            | 137 ++++++++-
  vllm/models/inkling2/speculator_config.py     |  17 +-
- vllm/parser/inkling.py                        | 195 ++++++++++--
+ vllm/parser/inkling.py                        | 196 ++++++++++--
  vllm/parser/utils.py                          |  12 +-
  vllm/v1/core/kv_cache_manager.py              |   3 +
  vllm/v1/core/sched/scheduler.py               |  38 ++-
@@ -129,7 +130,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 133 ++++++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 ++-
  vllm/v1/worker/extensible_kv_cache.py         |  11 +
- 41 files changed, 2517 insertions(+), 167 deletions(-)
+ 41 files changed, 2518 insertions(+), 167 deletions(-)
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w8.py
@@ -3266,7 +3267,7 @@ index d2cdfc1b21..f3bac416dd 100644
      def _is_dflash2(spec: "SpeculativeConfig") -> bool:
          draft = spec.draft_model_config
 diff --git a/vllm/parser/inkling.py b/vllm/parser/inkling.py
-index 28978eb954..dd98c7b0cf 100644
+index 28978eb954..f7fa16d73c 100644
 --- a/vllm/parser/inkling.py
 +++ b/vllm/parser/inkling.py
 @@ -26,16 +26,24 @@ from __future__ import annotations
@@ -3313,7 +3314,7 @@ index 28978eb954..dd98c7b0cf 100644
  def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
      """Carve the `args` object out of the tool-call JSON wrapper.
  
-@@ -111,14 +122,82 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
+@@ -111,14 +122,83 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
      converter, `_compute_arg_delta` streams the wrapper verbatim into
      the OpenAI `arguments` field (`converter is None -> raw delta`,
      unconditionally; `stream_arg_deltas=False` does not stop it).
@@ -3381,16 +3382,17 @@ index 28978eb954..dd98c7b0cf 100644
 +
 +
 +def _any_tool_payload(functions: list) -> Format:
-+    """A call to one of the request's tools with any JSON arguments, unless a
-+    tool is strict: then each tool's own payload."""
++    """Any JSON arguments, unless a tool is strict: then each tool's own payload.
++    Without a strict tool the name stays free: the model names the tool in the block
++    header first, and a declared name forced here would carry the other tool's
++    arguments; an unknown name reaches the client, which can reject it."""
 +    if any(getattr(f, "strict", None) for f in functions):
 +        return _one_of([_tool_payload(f) for f in functions])
-+    names = sorted({f.name for f in functions})
 +    return JSONSchemaFormat(
 +        json_schema={
 +            "type": "object",
 +            "properties": {
-+                "name": {"type": "string", "enum": names},
++                "name": {"type": "string"},
 +                "args": {"type": "object"},
 +            },
 +            "required": ["name", "args"],
@@ -3400,7 +3402,7 @@ index 28978eb954..dd98c7b0cf 100644
  
  
  def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
-@@ -130,9 +209,10 @@ def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
+@@ -130,9 +210,10 @@ def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
      re-running the converter. Returns None before the value starts, so the
      converter decides whether a string value may stream.
      """
@@ -3413,7 +3415,7 @@ index 28978eb954..dd98c7b0cf 100644
      depth = 0
      in_string = escape = in_value = False
      for ch in span:
-@@ -346,12 +426,17 @@ class InklingParser(ParserEngine):
+@@ -346,12 +427,17 @@ class InklingParser(ParserEngine):
              return request
          structured_outputs = request.extract_structured_outputs()
          if structured_outputs is None or (
@@ -3434,7 +3436,7 @@ index 28978eb954..dd98c7b0cf 100644
          json_format = structured_outputs_to_format(structured_outputs)
  
          vocab = self.vocab
-@@ -371,13 +456,9 @@ class InklingParser(ParserEngine):
+@@ -371,13 +457,9 @@ class InklingParser(ParserEngine):
              )
          output_format: Format
          if prefix is None:
@@ -3449,7 +3451,7 @@ index 28978eb954..dd98c7b0cf 100644
                      model,
                      text,
                      json_format,
-@@ -386,7 +467,88 @@ class InklingParser(ParserEngine):
+@@ -386,7 +468,88 @@ class InklingParser(ParserEngine):
              )
          else:
              output_format = SequenceFormat(elements=[json_format, end])
@@ -3539,7 +3541,7 @@ index 28978eb954..dd98c7b0cf 100644
          grammar = StructuredOutputsParams(structural_tag=json.dumps(tag.model_dump()))
          if isinstance(request, ChatCompletionRequest):
              request.structured_outputs = grammar
-@@ -394,7 +556,6 @@ class InklingParser(ParserEngine):
+@@ -394,7 +557,6 @@ class InklingParser(ParserEngine):
          else:
              request._parser_structured_outputs = grammar
          request._grammar_from_parser = True

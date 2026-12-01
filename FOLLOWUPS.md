@@ -68,6 +68,9 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     mantissa); `turboquant_k8v4` is a backend of its own. Upstream as an issue first, once it
     works.
 
+60. **CPU-tier miss at prompt length 63 modulo 64** [NS]: such a prompt is not found in host RAM the first
+    time (13 other lengths are; a second recompute makes it hit). Also before the rebase. Look at
+    `SconvStateManager`'s tail against the chunk that the first generated token completes.
 13. **Drafter W4 at 6-16 requests** [NS]: past ~21 rows the W4 kernels
     are tensor-core bound (int4 halves the bytes per MAC, so the bound comes at half the
     rows of INT8): 1.3 ms per step at 6 requests. fp16 accumulation doubles the MMA rate on
@@ -127,15 +130,9 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
 
 ## Phase 5: tool calls
 
-61. **Undeclared tools**: without `strict` the grammar leaves the name free, and the model sometimes
-    calls a tool that does not exist (2-3 of 24 on a one-tool request). Constraining only the
-    payload's name would be worse: the model has already named the tool in the block's header, and
-    would then call another one with the wrong arguments. It has to hold from the header, that is a grammar of
-    the whole answer (reasoning, text or a declared name).
-60. **CPU-tier miss at prompt length 63 modulo 64** [NS]: such a prompt is not found in host RAM the first
-    time (13 other lengths are; a second recompute makes it hit). Also before the rebase. Look at
-    `SconvStateManager`'s tail against the chunk that the first generated token completes.
-
+61. **Undeclared tools** (issue #4, NOTES): measured in 0.1.7-0.1.8, every grammar moves the failure
+    (made-up arguments or loops to `max_tokens`); the name stays free unless a tool is strict. Worth
+    revisiting only with a model that stops imagining tools.
 ## To consider
 
 59. **From [lulakien/inkling2-mini-3090-recipe](https://github.com/lulakien/inkling2-mini-3090-recipe)** [LU]

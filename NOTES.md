@@ -214,10 +214,15 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   `HYPERINKLING_TOOL_GRAMMAR` constrains the tool blocks from the first token (the triggers are
   token ids) and makes `required`, a named tool and `parallel_tool_calls: false` hold. vLLM rewrites invalid arguments in the
   history to `{}`, so a model cannot see its own broken call.
-- **The model calls tools the request never offered** when it should ask (issue #4: one
-  `write_file` tool, "save that to a file", 5 of 6 calls to `list_directory` or `bash` at temperature
-  0). The grammar now limits the name to the request's tools; asking instead stays the system
-  prompt's job.
+- **The model calls tools the request never offered** (issue #4: one `write_file` tool, "save that
+  to a file": 9 of 12 answers call `list_directory` or `bash`; its reasoning lists tools that are
+  not there). A grammar only moves the failure: the name forced in the payload gives `write_file`
+  with made-up arguments (6 of 6); a grammar from the block header (only declared tools at all)
+  gives no bad call but loops reasoning and text to `max_tokens` (7 of 12); reasoning only before
+  text cuts the loops (2) but brings made-up calls back (3). So the name stays free and the client
+  rejects it, as upstream does for other models (vllm#67684). With any strict tool in the request
+  every call keeps a declared name (the strict schemas need it), so an undeclared tool comes out as
+  a declared one there.
 - **Streamed tool arguments were quadratic** (fixed upstream by vllm#69297): the parser
   re-read the whole call at every delta and stalled the API server; 5,000 characters cost
   1.6 s of CPU, now 0.04 s.

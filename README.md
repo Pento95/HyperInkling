@@ -52,9 +52,11 @@ The OpenAI-compatible API is at `http://127.0.0.1:8080/v1`, model `inkling-2-min
 (`GET /health` when it is up; `GET /` is a 404 by design).
 
 **Sampling:** temperature 1.0 is the model's default. Its card reports that it can get stuck in
-long reasoning loops: cap `max_tokens` and the agent's turns. With tools, the model calls one
-rather than asking when a request is underspecified ("save that to a file" with no file): say in
-the system prompt to ask when a path, target or command is missing.
+long reasoning loops: cap `max_tokens` and the agent's turns. With tools, the model sometimes
+calls one the request did not offer (it imagines an agent's usual `list_directory` or `bash`),
+mostly when the request is underspecified: check the returned name against your tools, answer
+"no such tool", and say in the system prompt to ask when a path or target is missing (with a
+`strict` tool in the request, names are limited to the declared ones).
 
 The port is published on 127.0.0.1 only: to serve other machines set `BIND=0.0.0.0` and a
 `VLLM_API_KEY` in `.env` (the wizard does both). With a key, every path except `/health`, `/ping`, `/load` and
@@ -166,7 +168,7 @@ at 1 request (495k at 6), as far as the 24 GiB allow, not to the model's 1M.
 | `SPEC_K` | `[[1,2,4],[3,8,3]]` | drafts verified per step, by batch size, when the adaptive length is off | none | |
 | `SPEC_DRAFT` | `probabilistic` | drafts sampled from the draft distribution | none | +15-20% on structured output at temperature > 0 |
 | `HYPERINKLING_MOE_ORDER` | 1 | each expert's rows in a fixed order: the same prefill gives the same numbers bit for bit (generation with DSpark still varies between runs) | none | 0: +0.4% decode at 6 requests |
-| `HYPERINKLING_TOOL_GRAMMAR` | 1 | tool calls constrained to valid JSON naming one of the request's tools, and to the schema of tools with `strict: true`; `tool_choice` `required` or a named tool forces the call | none | decode within noise (1 and 6 requests); no broken calls in the test where 8 of 12 were |
+| `HYPERINKLING_TOOL_GRAMMAR` | 1 | tool calls constrained to valid JSON, and to the schema of tools with `strict: true`; `tool_choice` `required` or a named tool forces the call | none | decode within noise (1 and 6 requests); no broken calls in the test where 8 of 12 were |
 | `JSON_COMPACT` | 1 | constrained JSON (`response_format`, tool calls) without whitespace between tokens | none | none measured: the model already writes compact tool calls |
 | `WARMUP` | 1 | requests at the shapes vLLM's warmup leaves out, right after `/health` | none | no compile stalls on the first requests (4 s at boot, 14 s after an update) |
 | `HOST` / `VLLM_API_KEY` | 127.0.0.1 / none | who can connect | none | none |
