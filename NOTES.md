@@ -43,6 +43,11 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   E4M3 bits shifted into FP16 fields are exactly value * 2^-8 (subnormals too), so the
   attention MMAs run in fp16 and the 2^8 goes into the softmax scale (K) and the
   output (V). Two earlier decodes (via fp32, via integer bf16 bits) were 2-7x slower.
+  Upstream (vllm#70581) now has the same encoder and scale with a pair decode and bf16 MMAs:
+  we keep its encoder and prefill tiling (BLOCK_M <= 64, one stage: -27% prefill attention time)
+  and our decode (-10 to -25% decode attention time at 6 requests; end to end +7% at 32k x 6,
+  within noise elsewhere). fp16 MMAs round less than bf16: upstream's exact-equality test
+  against the bf16 path differs by up to 8e-4 here (2e-3 tolerance in our patch).
 - **Where a decode step goes** (nsys, `bench/profile_spec.sh`, 6 requests, 22.4 ms): Marlin experts 12.0 ms (at bandwidth: ~60 of 128 experts per layer visit, measured
   on captured routing; same-domain requests share only ~7% more), `_w8_kernel` 3.6 ms
   (qkvr, o, the LM head: the small matrices stay at 300-500 GB/s whatever the tile),
@@ -127,7 +132,11 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   one it is always bf16, whatever `kv_cache_dtype` the speculative config says) and a
   FlashAttention impl that only writes KV (FlashAttention refuses fp8 on SM8x; the draft
   attention runs in `block_decode_attention`, which reads the emulated E4M3 cache). Its
-  pages then pack with the target's instead of being padded to them.
+  pages then pack with the target's instead of being padded to them: a BF16 draft KV costs
+  ~18% of the context (258k against 315k tokens). Upstream forces BF16 for the DSpark draft
+  (vllm#70581); `HYPERINKLING_DRAFT_KV_FP8=1` (default) keeps it FP8. For DFlash2 it costs no
+  acceptance: the draft's |K| stays under 14 and |V| under 72 (E4M3 saturates at 448), offline
+  3.35 tokens per step against 3.34 exact.
 - **Longest request** (DSpark, vision tower on the GPU, 8 requests, FP8 KV): 340k,
   357k with async off (`docs/memory_matrix.tsv`). The global layers hold almost all of it; async scheduling costs
   ~17k tokens (two in-flight tails) for +3-4% decode.
@@ -161,7 +170,7 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
 
 - **`incoai/Inkling-2-Mini-DFlash2`, 5 layers with a 2048-token window, 16 candidates per
   position and a selector that walks them.** vLLM's generic DFlash2 path got three things wrong
-  for Inkling 2 (our upstream PR, branch `inkling-dflash2` on the fork): the capture ids (DFlash
+  for Inkling 2 (vllm#71067 and #70442): the capture ids (DFlash
   adds 1; Inkling 2 captures each visit's input and appends the final-norm output), the
   target's `embed_norm` on the shared embeddings (without it no draft is accepted), and the soft
   cap on the selector's summed scores (`selector_softcap_mode`). The drafter's own SGLang patch
@@ -176,9 +185,11 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
 - **Where each drafter wins** (one RTX 3090 Ti, `bench/spec_bench.py`, `extract_bench.py`,
   `context_bench.py`, `scripts/quick_bench.py`): DFlash2 +30-45% on chat, code and structured
   output at 0.2-0.5, +12% decode on document extraction with pages, +20-40% at 8-64 requests (it
-  still beats no speculation at 64, where DSpark loses 23%). DSpark +10-19% on 8-32k-token documents
-  summarized whole: its global layer sees the whole document, DFlash2's window 2048 tokens. At 128k
-  they are even, both ~1.8x no speculation. The context lookup adds 2-3% to DFlash2.
+  still beats no speculation at 64, where DSpark loses 23%). DSpark +10-30% on 8-32k-token documents
+  summarized whole: its global layer sees the whole document, DFlash2's window 2048 tokens. A 3090
+  field report (issue #3) puts the crossover between ~1k and ~3k tokens of prompt, whatever the
+  number of requests. At 128k they are even, both ~1.8x no speculation. The context lookup adds
+  2-3% to DFlash2.
 - **The lookup's point masses on DFlash2's sparse draft-logits cache**: the cache clears only the
   candidates it wrote last, so a point mass would leave its token at 0 the next step and rejection
   sampling would no longer be exact. `ContextLookup.claim_candidates` records the token as the
@@ -203,7 +214,11 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   `HYPERINKLING_TOOL_GRAMMAR` constrains the tool blocks from the first token (the triggers are
   token ids) and makes `required`, a named tool and `parallel_tool_calls: false` hold. vLLM rewrites invalid arguments in the
   history to `{}`, so a model cannot see its own broken call.
-- **Streamed tool arguments were quadratic** (upstream, vllm#69297, in our patch): the parser
+- **The model calls tools the request never offered** when it should ask (issue #4: one
+  `write_file` tool, "save that to a file", 5 of 6 calls to `list_directory` or `bash` at temperature
+  0). The grammar now limits the name to the request's tools; asking instead stays the system
+  prompt's job.
+- **Streamed tool arguments were quadratic** (fixed upstream by vllm#69297): the parser
   re-read the whole call at every delta and stalled the API server; 5,000 characters cost
   1.6 s of CPU, now 0.04 s.
 - **A prefix hit answers slightly differently from a recompute** (`bench/prefix_hit.py`: mean total

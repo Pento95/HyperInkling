@@ -85,5 +85,6 @@ The server is OpenAI-compatible (`/v1`, model `inkling-2-mini`), with tool calls
 Apache-2.0, as the base models. The abliteration by [OpenUncensored](https://openuncensored.com);
 the model and DSpark drafter by Thinking Machines Lab; vLLM support from
 [#69028](https://github.com/vllm-project/vllm/pull/69028) and, on Ampere, Ar4ikov's
-[#69165](https://github.com/vllm-project/vllm/pull/69165); the porting approach follows
+[#69165](https://github.com/vllm-project/vllm/pull/69165) and
+[#70581](https://github.com/vllm-project/vllm/pull/70581) (FP8 KV); the DFlash2 drafter by incoai; the porting approach follows
 [HyperQwen](https://github.com/syv-ai/HyperQwen).

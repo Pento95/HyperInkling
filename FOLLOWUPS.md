@@ -8,7 +8,7 @@ fetched with `hf download --include` only when chosen.
 |---|---|
 | 2, the checkpoint (new files on HF) | 33 |
 | 3, context | 58, 18, 60, 13, 55 |
-| 4, speed and upstream | 58, 64, 22, 10, 7, 21, 32 |
+| 4, speed and upstream | 58, 64, 22, 10, 7, 21 |
 | 5, tool calls | 61 |
 
 Released: `ghcr.io/pento95/hyperinkling:0.1.6` (compose default) and two HF checkpoints, the
@@ -18,7 +18,7 @@ tag (`scripts/build-image.sh` refuses a published one) and the compose default.
 
 Where each idea comes from: **[HQ]** HyperQwen (github.com/syv-ai/HyperQwen, `patches/`, docs),
 **[BS]** basalt (github.com/jesdga95/basalt, MIT), **[AR]** Ar4ikov's vLLM PRs
-[#69165](https://github.com/vllm-project/vllm/pull/69165) (Inkling 2 on SM80/86/89) and
+[#69165](https://github.com/vllm-project/vllm/pull/69165) (Inkling 2 on SM80/86/89, merged) and
 [#69141](https://github.com/vllm-project/vllm/pull/69141) (compressed-tensors experts),
 **[AX]** github.com/agent2x0r/inkling2-sm86-kernels (2x3090 bring-up, `labs/`, `csrc/`),
 **[C3]** club-3090 (github.com/noonghunna/club-3090, its `vllm-inkling` image recipe),
@@ -66,7 +66,7 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     then decode speed, acceptance and the KL of the real format. Starting points:
     `vllm/v1/attention/ops/int4_per_token_head.py` (nibbles, RHT, zero point in the scale's
     mantissa); `turboquant_k8v4` is a backend of its own. Upstream as an issue first, once it
-    works, and only after #69165.
+    works.
 
 13. **Drafter W4 at 6-16 requests** [NS]: past ~21 rows the W4 kernels
     are tensor-core bound (int4 halves the bytes per MAC, so the bound comes at half the
@@ -81,12 +81,11 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
 ## Phase 4: speed and polish
 
 58. **DFlash2, what is left** [NS] (NOTES "DFlash2"): the selector's codebooks in INT8 (2 x 103 MB
-    bf16, ~10k tokens of KV); the draft KV in bf16 (the drafter's values are not unit-scale, DSpark keeps
-    bf16 on SM12x for that reason), which needs `SconvStateManager` to take a hit alignment larger than
-    the block size (its assert fires: the alignment is set before the draft's pages are known);
-    long-document acceptance (DSpark is 10-19% ahead at 8-32k); our block-attention fix for SM8x as a
-    comment on #69165 once both PRs are in; published checkpoints keep `mtp.safetensors` (636 MB) for
-    `SPEC=dspark`.
+    bf16, ~10k tokens of KV); long-document acceptance (DSpark is 10-30% ahead at 8-32k, from ~3k
+    tokens of prompt); the drafts on image turns (text only today); the SM8x block attention
+    (`BlockDraftImpl`) upstream after #71067; published checkpoints keep `mtp.safetensors` (636 MB)
+    for `SPEC=dspark`. A BF16 draft KV still trips `SconvStateManager`'s hit-alignment assert (the
+    alignment is set before the draft's pages are known); the FP8 one costs no acceptance.
 
 7. **Per-request verify length** [BS draft policy, vLLM adaptive verification]: needs decode
    graphs with per-request query lengths; docs/varlen-decode-investigation.md maps the
@@ -110,21 +109,18 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     container builds it).
 22. **Upstream PRs**, one at a time; vLLM's `AGENTS.md` wants a human who reviewed every line and ran the
     tests, the `pr-checklist` skill, its PR template, disclosure of AI use.
+    - Open: #71067 (DFlash2 drafts of Inkling 2: capture ids, soft cap; depends on #70442, embed_norm).
     - Truncated tool arguments (misplaced brace): branch `inkling-misplaced-brace` on the owner's fork,
-      ready but not opened. On a real server: 16 of 16 broken calls were cut, 0 of 20 with the fix
-      (in 8 of them the wrapper's brace stays: the model wrote one closer too few, so it
-      cannot be told apart; the description must say it). Neighbours: #51141 (replaces the streaming
-      conversion), #69297 (in our patch), #69347.
+      on hold: the client gets invalid JSON either way, so it only helps clients that repair it.
+      A repair (`}` -> `]` when unambiguous) would be worth a PR. Neighbours: #51141, #69347.
+    - Faster SM8x E4M3 decode (bytes into fp16, fp16 MMAs) against #70581's pair decode: -10 to -25%
+      attention time at 6 requests, but end to end +7% only at 32k x 6 (within noise elsewhere): not
+      enough for a PR as it stands.
     - Tool grammar: comment on #54120 (open, stalled; does not fit Inkling 2: the model writes its own
       `<|message_model|>`, reasoning comes first, calls carry the name before the marker).
-    - #69297: our timings as a comment.
     - Images over the encoder budget that wait forever: #68203 / #68204 (open) cover it; a comment there, no PR of ours.
     - Candidates to agree on first (they come from HyperQwen): continuous usage while a parser
       buffers, `--api-key` on every path, the stall sentinel.
-32. **BASE to vLLM main when #69165 merges** [AR]: `patches/BASE` is its head today
-    (`scripts/setup-vllm.sh` stops if a force-push removed it). #69165 hit a sampler-warmup
-    OOM at `max_num_seqs` 256: keep the wizard's cap.
-
 64. **No speculation above a batch size** [NS]: DSpark only breaks even at 32 requests and loses 23% at
     64 (prose, `scripts/quick_bench.py`); DFlash2 is still +35% over no speculation at 64. The adaptive
     verify length could take 0 as a candidate (vLLM's schedule accepts k = 0); the wizard warns instead.

@@ -5,9 +5,10 @@ Lab, Apache-2.0) on one RTX 3090 / 3090 Ti, with vLLM.** Text and images (docume
 tool calls, strict JSON output, ~349k tokens of context per request, several requests at
 once, and speculative decoding with the DFlash2 drafter (or the model's own DSpark).
 
-Upstream vLLM runs Inkling 2 Mini on Hopper and Blackwell. This repository is the port to
-one Ampere card (sm86) plus a requantized checkpoint that fits in 24 GB: a pinned vLLM with
-one patch, a model-preparation pipeline, and a launcher with measured defaults.
+Upstream vLLM runs Inkling 2 on Ampere too, with the released checkpoint: 19 GB of weights,
+little room left for context on 24 GB. This repository serves it from a requantized checkpoint
+(INT4 experts; attention, LM head and embeddings INT8 at load) on one sm86 card: a pinned vLLM
+with one patch, a model-preparation pipeline, and a launcher with measured defaults.
 
 It does not aim to beat other inference engines on one request at a time. It is a solid base
 for serving the new Inkling 2 Mini to **several requests in parallel** on one 3090: vLLM's
@@ -51,7 +52,9 @@ The OpenAI-compatible API is at `http://127.0.0.1:8080/v1`, model `inkling-2-min
 (`GET /health` when it is up; `GET /` is a 404 by design).
 
 **Sampling:** temperature 1.0 is the model's default. Its card reports that it can get stuck in
-long reasoning loops: cap `max_tokens` and the agent's turns.
+long reasoning loops: cap `max_tokens` and the agent's turns. With tools, the model calls one
+rather than asking when a request is underspecified ("save that to a file" with no file): say in
+the system prompt to ask when a path, target or command is missing.
 
 The port is published on 127.0.0.1 only: to serve other machines set `BIND=0.0.0.0` and a
 `VLLM_API_KEY` in `.env` (the wizard does both). With a key, every path except `/health`, `/ping`, `/load` and
@@ -65,7 +68,7 @@ works; 64 GB lets the prefix-cache CPU tier hold long shared prompts.
 ### Without Docker
 
 ```bash
-scripts/setup-vllm.sh            # vllm/ = vLLM PR #69165 at patches/BASE + our patch
+scripts/setup-vllm.sh            # vllm/ = vLLM main at patches/BASE (+ #71067) + our patch
 scripts/build-vllm.sh            # venv/, sm86 only (~30-60 min)
 hf download Pentium95/Inkling-2-Mini-W4A16-g128-gptq --local-dir models/Inkling-2-Mini-W4A16-g128-gptq
 python3 scripts/wizard.py         # the same questions, writes .env
@@ -89,26 +92,25 @@ RTX 3090 Ti undervolted to 350 W with [gpu-unlock](https://github.com/zagitta/gp
 active; the defaults (KV cache FP8 E4M3, prefill chunk 2048, async scheduling). Prompts of
 exactly 8k or 32k tokens (AA-LCR documents, a detailed summary asked), 512 tokens out, greedy.
 Prefill on prompts never seen; decode on the same prompts again as prefix-cache hits,
-counted only while every request generates, so no prefill is inside it. "Aggregate" is the
-sum over the requests running at once (`bench/context_bench.sh`).
+counted only while every request generates (median of 3 passes). "Aggregate" is the sum over
+the requests running at once (`bench/context_bench.sh`), tok/s:
 
-| | 1 request, no DSpark | 1 request, DSpark | 6 requests, no DSpark | 6 requests, DSpark |
-|---|---|---|---|---|
-| prefill, per request, 8k context | 6,283 tok/s | 6,191 tok/s | 2,292 tok/s | 2,417 tok/s |
-| prefill, aggregate, 8k context | 6,283 tok/s | 6,191 tok/s | 6,243 tok/s | 6,191 tok/s |
-| decode, per request, 8k context | 131 tok/s | 267 tok/s | 68 tok/s | 114 tok/s |
-| decode, aggregate, 8k context | 131 tok/s | 267 tok/s | **407 tok/s** | **686 tok/s** |
-| prefill, per request, 32k context | 5,255 tok/s | 5,209 tok/s | 2,123 tok/s | 2,114 tok/s |
-| prefill, aggregate, 32k context | 5,255 tok/s | 5,209 tok/s | 5,267 tok/s | 5,223 tok/s |
-| decode, per request, 32k context | 124 tok/s | 188 tok/s | 58 tok/s | 108 tok/s |
-| decode, aggregate, 32k context | 124 tok/s | 188 tok/s | **350 tok/s** | **646 tok/s** |
+| | 1 request: no speculation | DSpark | DFlash2 | 6 requests: no speculation | DSpark | DFlash2 |
+|---|---|---|---|---|---|---|
+| prefill, per request, 8k | 6,148 | 6,307 | 6,267 | 1,831 | 1,857 | 1,825 |
+| prefill, aggregate, 8k | 6,148 | 6,307 | 6,267 | 6,337 | 6,334 | 6,304 |
+| decode, per request, 8k | 131 | 290 | 219 | 69 | 117 | 106 |
+| decode, aggregate, 8k | 131 | 290 | 219 | 414 | **702** | 636 |
+| prefill, per request, 32k | 5,550 | 5,555 | 5,533 | 1,677 | 1,650 | 1,677 |
+| prefill, aggregate, 32k | 5,550 | 5,555 | 5,533 | 5,556 | 5,518 | 5,525 |
+| decode, per request, 32k | 123 | 261 | 204 | 57 | 111 | 93 |
+| decode, aggregate, 32k | 123 | 261 | 204 | 345 | **664** | 561 |
 
 One prompt already fills the GPU (prefill is compute-bound), so 6 at once share the same
-~6,200 tok/s. gpu-unlock raises the bf16 tensor-core rate (102 TFLOPS on a cuBLAS GEMM instead
-of ~40): it changes prefill, not decode, which is bandwidth-bound
-at the power limits of these tables (a card capped at 250 W sat at its cap in a field report). DSpark's
-cells at one request are one prompt: between prompts they range from 170 to 400 tok/s at 8k (mean 284). DSpark is lossless (the
-target verifies every draft); how much it gains depends on the text: most on code, structured
+~6,300 tok/s. gpu-unlock raises the bf16 tensor-core rate (102 TFLOPS on a cuBLAS GEMM instead
+of ~40): it changes prefill, not decode, which is bandwidth-bound. A 3090 (not Ti) at 320 W
+without gpu-unlock lands at 86-88% of these numbers (issue #3). Speculation is lossless (the
+target verifies every draft); what it gains depends on the text: most on code, structured
 output and answers that quote the prompt, least on free prose like these summaries.
 
 **Which drafter** (`SPEC`, both lossless; one request unless stated, 1.5-2k-token answers):
@@ -119,25 +121,15 @@ output and answers that quote the prompt, least on free prose like these summari
 | the same at 6 requests, aggregate | | 421 tok/s | **627 tok/s** |
 | document extraction: 1-3 pages, 6k-token prompts, 6 at once (`bench/extract_bench.py`) | | 469 tok/s, 83 requests in 5 min | **541 tok/s, 96-104** |
 | 8 / 16 / 32 / 64 requests, prose (`scripts/quick_bench.py`) | 527 / 798 / 1,263 / 1,860 | 532 / 789 / 1,242 / 1,427 | **751 / 1,089 / 1,468 / 1,930** |
-| 8k / 32k documents summarized whole (the table above) | 131 / 124 | **324 / 198** | 282-311 / 166 |
+| 8k / 32k documents summarized whole (the table above) | 131 / 123 | **290 / 261** | 219 / 204 |
 | 128k documents, 1 / 2 requests | 101 / 144 | 185 / 247 | 189 / 252 |
 
-DSpark's own layer sees the whole context, DFlash2's window the last 2,048 tokens: DSpark is ahead
-on long documents read whole, DFlash2 everywhere else (NOTES "DFlash2"). DFlash2 is a separate
-1 GB download (`incoai/Inkling-2-Mini-DFlash2`, Apache-2.0; Compose fetches it).
-
-A field report on a **3090 (not Ti)**, power limit 320 W, gpu-unlock active, 0.1.2, same bench:
-
-| | 1 request, no DSpark | 1 request, DSpark | 6 requests, no DSpark | 6 requests, DSpark |
-|---|---|---|---|---|
-| prefill, per request, 8k context | 5,745 tok/s | 5,770 tok/s | 2,124 tok/s | 2,093 tok/s |
-| prefill, aggregate, 8k context | 5,745 tok/s | 5,770 tok/s | 5,803 tok/s | 5,800 tok/s |
-| decode, per request, 8k context | 123 tok/s | 268 tok/s | 63 tok/s | 102 tok/s |
-| decode, aggregate, 8k context | 123 tok/s | 268 tok/s | 381 tok/s | 611 tok/s |
-| prefill, per request, 32k context | 4,805 tok/s | 4,876 tok/s | 1,979 tok/s | 1,973 tok/s |
-| prefill, aggregate, 32k context | 4,805 tok/s | 4,876 tok/s | 4,888 tok/s | 4,877 tok/s |
-| decode, per request, 32k context | 116 tok/s | 180 tok/s | 54 tok/s | 98 tok/s |
-| decode, aggregate, 32k context | 116 tok/s | 180 tok/s | 326 tok/s | 590 tok/s |
+DSpark's own layer sees the whole context, DFlash2's window the last 2,048 tokens: DFlash2 is
+ahead on prompts up to ~1k tokens, DSpark from ~3k on answers that read the whole prompt (a
+summary, an answer quoting a document), whatever the number of requests (issue #3). With
+images and strict JSON output (the extraction row) DFlash2 is ahead. DFlash2 drafts from the
+text only: on image turns it does not see the pictures. It is a separate 1 GB download
+(`incoai/Inkling-2-Mini-DFlash2`, Apache-2.0; Compose fetches it).
 
 ## Context and the knobs that trade it
 
@@ -174,7 +166,7 @@ at 1 request (495k at 6), as far as the 24 GiB allow, not to the model's 1M.
 | `SPEC_K` | `[[1,2,4],[3,8,3]]` | drafts verified per step, by batch size, when the adaptive length is off | none | |
 | `SPEC_DRAFT` | `probabilistic` | drafts sampled from the draft distribution | none | +15-20% on structured output at temperature > 0 |
 | `HYPERINKLING_MOE_ORDER` | 1 | each expert's rows in a fixed order: the same prefill gives the same numbers bit for bit (generation with DSpark still varies between runs) | none | 0: +0.4% decode at 6 requests |
-| `HYPERINKLING_TOOL_GRAMMAR` | 1 | tool calls constrained to valid JSON, and to the schema of tools with `strict: true`; `tool_choice` `required` or a named tool forces the call | none | decode within noise (1 and 6 requests); no broken calls in the test where 8 of 12 were |
+| `HYPERINKLING_TOOL_GRAMMAR` | 1 | tool calls constrained to valid JSON naming one of the request's tools, and to the schema of tools with `strict: true`; `tool_choice` `required` or a named tool forces the call | none | decode within noise (1 and 6 requests); no broken calls in the test where 8 of 12 were |
 | `JSON_COMPACT` | 1 | constrained JSON (`response_format`, tool calls) without whitespace between tokens | none | none measured: the model already writes compact tool calls |
 | `WARMUP` | 1 | requests at the shapes vLLM's warmup leaves out, right after `/health` | none | no compile stalls on the first requests (4 s at boot, 14 s after an update) |
 | `HOST` / `VLLM_API_KEY` | 127.0.0.1 / none | who can connect | none | none |
@@ -187,7 +179,7 @@ at 1 request (495k at 6), as far as the 24 GiB allow, not to the model's 1M.
 | attention projections | INT8 g128, quantized at load | Triton W8A16 GEMV/GEMM |
 | LM head | INT8 g128, fp32 logits (shared with the drafter) | same |
 | token embeddings | INT8 g128, in pinned host RAM (UVA) | lookup |
-| KV cache | unit-scale FP8 E4M3, emulated (sm86 has no FP8) | Triton attention, fp16 MMAs |
+| KV cache | unit-scale FP8 E4M3 in software (sm86 has no FP8): upstream's encoder | Triton attention, our E4M3 decode, fp16 MMAs |
 | loop controllers, sconv taps | bf16 | Triton batched GEMV |
 | short-conv state | only each step's last tokens hold real blocks | Triton |
 | DFlash2 drafter | layers INT4 g128, selector bf16; KV FP8 | Triton W4A16, block attention with CUDA graphs |
@@ -297,10 +289,12 @@ round with a new seed; a second round of 166k tokens changed nothing measurable 
   wizard style, the one-step-in-flight trade for context).
 - [basalt](https://github.com/jesdga95/basalt) (MIT): its DSpark draft policy (verify window
   by expected tokens per millisecond) and its handling of oversized images informed ours.
-- vLLM's Inkling 2 support ([#69028](https://github.com/vllm-project/vllm/pull/69028)), and
-  Thinking Machines Lab for the model and its drafter.
+- vLLM's Inkling 2 support ([#69028](https://github.com/vllm-project/vllm/pull/69028)),
+  Thinking Machines Lab for the model and its DSpark drafter, incoai for the DFlash2 drafter.
+- drrck82: the status page (#1), `.env.example` fixes (#6), field and bug reports (#3-#5).
 - Ar4ikov's vLLM PR [#69165](https://github.com/vllm-project/vllm/pull/69165) (Inkling 2 on
-  SM80/86/89), our vLLM base; his [#69141](https://github.com/vllm-project/vllm/pull/69141)
+  SM80/86/89), and [#70581](https://github.com/vllm-project/vllm/pull/70581) (johnsonshi,
+  gau-nernst: FP8 KV on Ampere), which our vLLM base includes; Ar4ikov's [#69141](https://github.com/vllm-project/vllm/pull/69141)
   (compressed-tensors experts) and
   [inkling2-sm86-kernels](https://github.com/agent2x0r/inkling2-sm86-kernels) (a 2x3090
   bring-up with SM86 kernel labs): ideas for the next steps (FOLLOWUPS.md).

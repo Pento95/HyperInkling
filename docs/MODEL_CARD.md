@@ -75,18 +75,21 @@ RTX 3090 Ti undervolted to 350 W with [gpu-unlock](https://github.com/zagitta/gp
 active (it raises prefill, not decode); HyperInkling's defaults (KV cache FP8 E4M3, prefill
 chunk 2048, async scheduling). Prompts of exactly 8k or 32k tokens, 512 tokens out, greedy;
 decode measured on prefix-cache hits while every request generates, so no prefill is inside
-it. "Aggregate" is the sum over the requests running at once.
+it (median of 3 passes). "Aggregate" is the sum over the requests running at once, tok/s:
 
-| | 1 request, no DSpark | 1 request, DSpark | 6 requests, no DSpark | 6 requests, DSpark |
-|---|---|---|---|---|
-| prefill, per request, 8k context | 6,283 tok/s | 6,191 tok/s | 2,292 tok/s | 2,417 tok/s |
-| prefill, aggregate, 8k context | 6,283 tok/s | 6,191 tok/s | 6,243 tok/s | 6,191 tok/s |
-| decode, per request, 8k context | 131 tok/s | 267 tok/s | 68 tok/s | 114 tok/s |
-| decode, aggregate, 8k context | 131 tok/s | 267 tok/s | **407 tok/s** | **686 tok/s** |
-| prefill, per request, 32k context | 5,255 tok/s | 5,209 tok/s | 2,123 tok/s | 2,114 tok/s |
-| prefill, aggregate, 32k context | 5,255 tok/s | 5,209 tok/s | 5,267 tok/s | 5,223 tok/s |
-| decode, per request, 32k context | 124 tok/s | 188 tok/s | 58 tok/s | 108 tok/s |
-| decode, aggregate, 32k context | 124 tok/s | 188 tok/s | **350 tok/s** | **646 tok/s** |
+| | 1 request: no speculation | DSpark | DFlash2 | 6 requests: no speculation | DSpark | DFlash2 |
+|---|---|---|---|---|---|---|
+| prefill, per request, 8k | 6,148 | 6,307 | 6,267 | 1,831 | 1,857 | 1,825 |
+| prefill, aggregate, 8k | 6,148 | 6,307 | 6,267 | 6,337 | 6,334 | 6,304 |
+| decode, per request, 8k | 131 | 290 | 219 | 69 | 117 | 106 |
+| decode, aggregate, 8k | 131 | 290 | 219 | 414 | **702** | 636 |
+| prefill, per request, 32k | 5,550 | 5,555 | 5,533 | 1,677 | 1,650 | 1,677 |
+| prefill, aggregate, 32k | 5,550 | 5,555 | 5,533 | 5,556 | 5,518 | 5,525 |
+| decode, per request, 32k | 123 | 261 | 204 | 57 | 111 | 93 |
+| decode, aggregate, 32k | 123 | 261 | 204 | 345 | **664** | 561 |
+
+DFlash2 (`incoai/Inkling-2-Mini-DFlash2`, the default) is ahead on prompts up to ~1k tokens, code,
+JSON and images; DSpark (this checkpoint's own) on answers that read a long prompt whole.
 
 ## Maximum context with HyperInkling (RTX 3090 Ti)
 
@@ -116,7 +119,8 @@ The server is OpenAI-compatible (`/v1`, model `inkling-2-mini`), with tool calls
 
 Apache-2.0, as the base model. Model and DSpark drafter by Thinking Machines Lab; vLLM support
 from [#69028](https://github.com/vllm-project/vllm/pull/69028) and, on Ampere, Ar4ikov's
-[#69165](https://github.com/vllm-project/vllm/pull/69165); the porting approach follows
+[#69165](https://github.com/vllm-project/vllm/pull/69165) and
+[#70581](https://github.com/vllm-project/vllm/pull/70581) (FP8 KV); the DFlash2 drafter by incoai; the porting approach follows
 [HyperQwen](https://github.com/syv-ai/HyperQwen). Ideas for the next steps from
 [#69141](https://github.com/vllm-project/vllm/pull/69141) and
 [inkling2-sm86-kernels](https://github.com/agent2x0r/inkling2-sm86-kernels).

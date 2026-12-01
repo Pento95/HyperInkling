@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A port of Inkling 2 Mini (upstream vLLM runs it on Ampere since #69165, but its checkpoint does not fit 24 GiB) to
+A port of Inkling 2 Mini (upstream vLLM runs it on Ampere since #69165, but its checkpoint leaves little room for context on 24 GiB) to
 one RTX 3090 Ti (sm86, 24 GiB), plus a requantized checkpoint that fits. Three parts: a pinned
 vLLM with one patch, a model-preparation pipeline (`prepare/`), and a server with measured
 defaults (`start.sh`). README.md has the numbers, NOTES.md the reasons behind every choice and
@@ -51,7 +51,7 @@ Key mechanisms of the port (spread across several files):
 - `HYPERINKLING_CAPTURE_DIR` enables the MoE input/routing capture hook used by GPTQ.
 - DFlash2 speculative decoding (the default, `SPEC=dflash2`, drafter in `DFLASH2_MODEL`):
   `Inkling2DFlash2SpeculatorConfig`/`Inkling2DFlash2Speculator` (`models/inkling2/speculator*.py`,
-  our upstream PR on branch `inkling-dflash2`); on sm8x the draft's attention is
+  vllm#71067, BASE's head); on sm8x the draft's attention is
   `BlockDraftImpl` (`dspark.py`, `block_decode_attention`, full CUDA graphs), the draft linears
   INT4, the lookup claims its point masses in DFlash2's sparse draft-logits cache.
 - DSpark speculative decoding (`SPEC=dspark`): the block drafter always drafts 7;
