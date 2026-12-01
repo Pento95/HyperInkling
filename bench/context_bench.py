@@ -6,13 +6,16 @@
 Per context and concurrency, two phases on the same prompts (AA-LCR documents, a unique nonce
 first, cut to the exact token count with /tokenize):
 - prefill: the prompts never seen, sent at once (max_tokens 1). Per request: prompt tokens /
-  its time to first token; aggregate: all prompt tokens / the last first token.
+  its time to first token; aggregate: all prompt tokens / the last first token. If /metrics
+  shows prefix-cache hits (GPU or CPU tier) on more than 2% of the prompt tokens, the prompts
+  were not cold (a second run on the same boot): the cell is n/a, or an error with --strict.
 - decode: the same prompts again, now prefix-cache hits, so every request starts generating
   together; 512 tokens each (min_tokens = max_tokens, temperature 0). Measured only in the
   window where all of them generate (from the last first token to the first finish), from
-  the streamed usage: no prefill inside.
-Each shape runs once unmeasured first (kernels compile on first use). Results:
-.local/context_bench/<label>.json.
+  the streamed usage: no prefill inside. Median of --reps passes (decode is bimodal from
+  pass to pass with speculation).
+Each shape runs once unmeasured first (kernels compile on first use); every prompt of a run
+has its own seed. Results: .local/context_bench/<label>.json.
 """
 
 import argparse
@@ -95,23 +98,48 @@ def _tokens_at(points, t):
     return max([n for s, n in points if s <= t], default=0)
 
 
-def measure(base, prompts, ctx, conc, seed, gen):
-    contents = [prompts.make(ctx, seed + i)[0] for i in range(conc)]
-    pre = _at_once(base, contents, 1)
-    ttft = [r["points"][0][0] for r in pre]
-    prompt_tokens = [r["prompt"] for r in pre]
+def _prefix_counters(base):
+    """(prompt tokens queried, prefix-cache hits on the GPU and any CPU tier)."""
+    queries = hits = 0.0
+    for line in urllib.request.urlopen(f"{base}/metrics", timeout=30).read().decode().splitlines():
+        if line.startswith("vllm:prefix_cache_queries_total"):
+            queries += float(line.rsplit(" ", 1)[1])
+        elif line.startswith("vllm:") and "prefix_cache_hits_total" in line:
+            hits += float(line.rsplit(" ", 1)[1])
+    return queries, hits
+
+
+def _decode(base, contents, gen):
     dec = _at_once(base, contents, gen)
     start = max(r["points"][0][0] for r in dec)
     end = min(r["points"][-1][0] for r in dec)
     assert end > start, "no window where every request decodes"
-    rates = [(_tokens_at(r["points"], end) - _tokens_at(r["points"], start)) / (end - start)
-             for r in dec]
+    return [(_tokens_at(r["points"], end) - _tokens_at(r["points"], start)) / (end - start)
+            for r in dec]
+
+
+def measure(base, prompts, ctx, conc, seed, gen, reps=1, strict=False):
+    contents = [prompts.make(ctx, seed + i)[0] for i in range(conc)]
+    q0, h0 = _prefix_counters(base)
+    pre = _at_once(base, contents, 1)
+    q1, h1 = _prefix_counters(base)
+    ttft = [r["points"][0][0] for r in pre]
+    prompt_tokens = [r["prompt"] for r in pre]
+    hit = (h1 - h0) / max(q1 - q0, 1)
+    cold = hit <= 0.02
+    if not cold and strict:
+        raise SystemExit(f"{ctx}x{conc}: {hit:.0%} of the prefill was prefix-cache hits")
+    passes = [_decode(base, contents, gen) for _ in range(reps)]
+    per_request = [statistics.mean(rates) for rates in passes]
+    aggregate = [sum(rates) for rates in passes]
     return {
         "context": statistics.mean(prompt_tokens),
-        "prefill_per_request": statistics.mean(p / t for p, t in zip(prompt_tokens, ttft)),
-        "prefill_aggregate": sum(prompt_tokens) / max(ttft),
-        "decode_per_request": statistics.mean(rates),
-        "decode_aggregate": sum(rates),
+        "prefill_hit": hit,
+        "prefill_per_request": (statistics.mean(p / t for p, t in zip(prompt_tokens, ttft))
+                                if cold else None),
+        "prefill_aggregate": sum(prompt_tokens) / max(ttft) if cold else None,
+        "decode_per_request": statistics.median(per_request),
+        "decode_aggregate": statistics.median(aggregate),
     }
 
 
@@ -121,14 +149,17 @@ def run(args):
     results = {}
     for ctx in args.contexts:
         for conc in args.conc:
-            # The same documents every run (DSpark's acceptance depends on the text); a
-            # server restart and no CPU tier keep runs from hitting each other's prefixes.
-            seed = ctx * 10 + conc
-            measure(base, prompts, ctx, conc, seed + 1000, args.gen)  # warm-up, unmeasured
-            r = measure(base, prompts, ctx, conc, seed, args.gen)
+            # The same documents every run (the drafts' acceptance depends on the text),
+            # distinct across shapes and from the warm-up: prompt i of a shape has seed
+            # seed + i, conc < 100.
+            seed = (ctx * 1000 + conc) * 200
+            measure(base, prompts, ctx, conc, seed + 100, args.gen)  # warm-up, unmeasured
+            r = measure(base, prompts, ctx, conc, seed, args.gen, args.reps, args.strict)
             results[f"{ctx}x{conc}"] = r
             print(f"{ctx:6d} tokens x{conc}: " + ", ".join(
-                f"{k} {v:,.0f}" for k, v in r.items()), flush=True)
+                f"{k} {v:,.2f}" if k == "prefill_hit"
+                else f"{k} {'n/a (prefix hit)' if v is None else f'{v:,.0f}'}"
+                for k, v in r.items()), flush=True)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{args.label}.json").write_text(json.dumps(results, indent=1))
 
@@ -148,7 +179,8 @@ def table(args):
     ctxs = sorted({int(k.split("x")[0]) for k in keys})
     cols = [(c, lb) for c in concs for lb in args.labels]
     def spec(lb):
-        return {"off": "no DSpark", "dspark": "DSpark"}.get(lb.rsplit("-", 1)[-1], lb)
+        names = {"off": "no speculation", "dspark": "DSpark", "dflash2": "DFlash2"}
+        return names.get(lb.rsplit("-", 1)[-1], lb)
 
     head = [f"{c} request{'s' if c > 1 else ''}, {spec(lb)}" for c, lb in cols]
     print("| | " + " | ".join(head) + " |")
@@ -158,7 +190,7 @@ def table(args):
             cells = []
             for c, lb in cols:
                 r = data[lb].get(f"{ctx}x{c}")
-                cells.append(f"{r[key]:,.0f} tok/s" if r else "")
+                cells.append("" if not r else "n/a" if r[key] is None else f"{r[key]:,.0f} tok/s")
             print(f"| {name}, {ctx // 1024}k context | " + " | ".join(cells) + " |")
 
 
@@ -171,6 +203,8 @@ def main():
     r.add_argument("--contexts", type=int, nargs="+", default=[8192, 32768])
     r.add_argument("--conc", type=int, nargs="+", default=[1, 6])
     r.add_argument("--gen", type=int, default=512)
+    r.add_argument("--reps", type=int, default=3, help="decode passes, median kept")
+    r.add_argument("--strict", action="store_true", help="fail on a warm prefill")
     t = sub.add_parser("table")
     t.add_argument("labels", nargs="+")
     a = ap.parse_args()
