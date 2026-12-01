@@ -1,12 +1,13 @@
-From 555d0e31605275e76ee4c013f2231d8beabf8894 Mon Sep 17 00:00:00 2001
+From 9115f5182842131d3c6ccb60b40dd8555cdd471f Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
-Date: Sat, 21 Nov 2026 05:39:42 +0100
+Date: Tue, 1 Dec 2026 15:04:49 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
 
-Runs Inkling2Loop on RTX 3090-class GPUs (on top of vllm#69165, which
-gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
+Runs Inkling2Loop on RTX 3090-class GPUs (on vllm main with vllm#71067,
+Inkling 2 DFlash2 drafts):
 - sm8x takes the SM12x Triton path (use_sm12x_path): Triton relative
-  attention and the SM12x low-M bf16 GEMMs (ll_gemm_sm120).
+  attention and the SM12x low-M bf16 GEMMs (ll_gemm_sm120), their PDL calls
+  compiled out below SM90 (ops/pdl.py).
 - Routed experts on Marlin MoE (ops/moe_marlin.py): NVFP4, MXFP8 and
   HyperInkling INT4 (AWQ layout, g128 asym, quant format "int4_awq").
 - INT8 W8A16 Triton linears (ops/linear_w8.py) for attention, LM head
@@ -14,8 +15,10 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
   behind HYPERINKLING_{ATTN,HEAD,EMBED}_W8 / HYPERINKLING_EMBED_UVA; tiles
   by output width (k/v, o, qkvr, LM head) for decode and verify batches
   (1-128 rows).
-- E4M3 KV decode on sm8x as fp16 holding value * 2^-8 (e4m3_f16_scaled):
-  the 2^8 goes into the softmax scale and the output, fp16 MMAs.
+- E4M3 KV on sm8x (vllm#70581's encoder, scale and prefill tiling): decoded
+  one byte per element into fp16 holding value * 2^-8, fp16 MMAs (no pair
+  interleave, no bf16 cast: -10 to -25% decode attention time at 6 requests);
+  a uint8 cache (the drafts') takes the same path.
 - sconv conv-state cache backs only each step's tail (SconvStateManager,
   after DFlashSlidingWindowManager): the window, the drafts in flight and
   one hit alignment; the rest of a prefill chunk is null and the conv skips
@@ -48,10 +51,9 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
   so --max-model-len -1 costs nothing); draft
   KV as the target's unit-scale E4M3 (HYPERINKLING_DRAFT_KV_FP8, through a
   KV-write-only FlashAttention impl: the draft's attention runs in
-  block_decode_attention).
-- DFlash2 drafts (incoai/Inkling-2-Mini-DFlash2): the Inkling2 DFlash2
-  speculator of our upstream PR (capture ids as-is, the target's embed_norm,
-  selector_softcap_mode); on sm8x the draft's attention runs in
+  block_decode_attention; without it, BF16 as upstream).
+- DFlash2 drafts (incoai/Inkling-2-Mini-DFlash2, config from vllm#71067): the
+  target's embed_norm (as vllm#70442); on sm8x the draft's attention runs in
   block_decode_attention (full CUDA graphs; FlashInfer, chosen for the fp8
   cache, has none), the shared INT8 head goes through Inkling2LogitsProcessor
   and the draft linears are INT4 g128 (HYPERINKLING_DRAFT_W4); the context
@@ -74,10 +76,8 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
   tool block to JSON, and to the parameter schemas when a tool is strict;
   reasoning and text stay free, except that a required or named tool_choice
   leaves only reasoning and calls, and parallel_tool_calls=false stops at one.
-  Arguments after a misplaced brace are returned whole instead of cut there.
-- Long streamed tool arguments without re-parsing them at every delta: the
-  arg_value_extender of vllm#69297 (MedUnes), with its tests; merged in main,
-  so it goes when BASE moves to main.
+  The call's name is one of the request's tools. Arguments after a misplaced
+  brace are returned whole instead of cut there.
 - Serving, after HyperQwen: --api-key guards every path but /health,
   /ping, /load, /version (auth-deny-default); stall sentinel
   (VLLM_ENGINE_STALL_SENTINEL_S, engine-stall-sentinel); continuous usage
@@ -88,8 +88,7 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- tests/models/inkling2/test_dflash2.py         | 193 ++++++++++++
- tests/parser/engine/test_inkling.py           |  94 +++++-
+ tests/models/inkling2/test_attention.py       |   5 +-
  tests/v1/worker/test_extensible_kv_cache.py   |  16 +
  vllm/config/vllm.py                           |   4 +
  vllm/entrypoints/common/cli_args.py           |   7 +-
@@ -97,32 +96,31 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../serve/middleware/authenticate.py          |  34 ++-
  vllm/envs.py                                  |   6 +
  vllm/model_executor/models/qwen3_dflash.py    |   5 +
- vllm/model_executor/models/qwen3_dflash2.py   |  25 +-
  vllm/models/inkling/nvidia/sconv_swa_attn.py  | 141 ++++++++-
- vllm/models/inkling2/nvidia/attention.py      |  43 ++-
+ vllm/models/inkling2/nvidia/attention.py      |  42 ++-
  vllm/models/inkling2/nvidia/dspark.py         | 224 ++++++++++++--
  vllm/models/inkling2/nvidia/loop.py           |  12 +
  vllm/models/inkling2/nvidia/model.py          |  96 +++++-
  vllm/models/inkling2/nvidia/moe.py            | 107 ++++++-
  vllm/models/inkling2/nvidia/ops/__init__.py   |  18 ++
  vllm/models/inkling2/nvidia/ops/attention.py  |   8 +-
- .../inkling2/nvidia/ops/attention_sm90.py     |  21 +-
+ .../inkling2/nvidia/ops/attention_sm90.py     |  55 ++--
  vllm/models/inkling2/nvidia/ops/bgemv.py      | 180 +++++++++++
  vllm/models/inkling2/nvidia/ops/dspark.py     |  22 +-
- vllm/models/inkling2/nvidia/ops/e4m3.py       |  10 +
  vllm/models/inkling2/nvidia/ops/linear.py     |   2 +-
  vllm/models/inkling2/nvidia/ops/linear_w4.py  | 210 +++++++++++++
  vllm/models/inkling2/nvidia/ops/linear_w8.py  | 139 +++++++++
- .../inkling2/nvidia/ops/ll_gemm_sm120.py      |  25 +-
+ .../inkling2/nvidia/ops/ll_gemm_sm120.py      |  24 +-
  vllm/models/inkling2/nvidia/ops/lookup.py     | 284 ++++++++++++++++++
  vllm/models/inkling2/nvidia/ops/moe_marlin.py | 272 +++++++++++++++++
  vllm/models/inkling2/nvidia/ops/moe_sm120.py  |   6 +-
+ vllm/models/inkling2/nvidia/ops/pdl.py        |  22 ++
  vllm/models/inkling2/nvidia/ops/sconv.py      |   3 +-
  vllm/models/inkling2/processing.py            |  50 ++-
  vllm/models/inkling2/quant_config.py          |  14 +-
  vllm/models/inkling2/speculator.py            | 137 ++++++++-
- vllm/models/inkling2/speculator_config.py     |  97 +++++-
- vllm/parser/inkling.py                        | 249 ++++++++++++++-
+ vllm/models/inkling2/speculator_config.py     |  17 +-
+ vllm/parser/inkling.py                        | 195 ++++++++++--
  vllm/parser/utils.py                          |  12 +-
  vllm/v1/core/kv_cache_manager.py              |   3 +
  vllm/v1/core/sched/scheduler.py               |  38 ++-
@@ -131,336 +129,34 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 133 ++++++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 ++-
  vllm/v1/worker/extensible_kv_cache.py         |  11 +
- .../gpu/spec_decode/speculator_config.py      |  53 ++--
- 44 files changed, 2978 insertions(+), 156 deletions(-)
- create mode 100644 tests/models/inkling2/test_dflash2.py
+ 41 files changed, 2517 insertions(+), 167 deletions(-)
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w8.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/lookup.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/moe_marlin.py
+ create mode 100644 vllm/models/inkling2/nvidia/ops/pdl.py
  create mode 100644 vllm/v1/spec_decode/dynamic/adaptive_k.py
 
-diff --git a/tests/models/inkling2/test_dflash2.py b/tests/models/inkling2/test_dflash2.py
-new file mode 100644
-index 0000000000..2e66a1a670
---- /dev/null
-+++ b/tests/models/inkling2/test_dflash2.py
-@@ -0,0 +1,193 @@
-+# SPDX-License-Identifier: Apache-2.0
-+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+"""Inkling2 with DFlash2 drafts: the speculator chosen for the target, the
-+capture ids it hands the target, the draft's input embeddings and the
-+selector's soft cap."""
-+
-+from types import SimpleNamespace
-+from unittest import mock
-+
-+import pytest
-+import torch
-+
-+from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
-+from vllm.model_executor.models.qwen3_dflash2 import (
-+    CandidateSelector,
-+    _score_edges_reference,
-+)
-+from vllm.models.inkling2.speculator_config import Inkling2DFlash2SpeculatorConfig
-+from vllm.v1.worker.gpu.spec_decode import speculator_config as sc
-+from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-+from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
-+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
-+    get_eagle3_aux_layers_from_config,
-+)
-+
-+_SPEC_DECODE = "vllm.v1.worker.gpu.spec_decode"
-+_DFLASH2 = f"{_SPEC_DECODE}.dflash2.config.DFlash2SpeculatorConfig"
-+_DFLASH = f"{_SPEC_DECODE}.dflash.config.DFlashSpeculatorConfig"
-+
-+
-+def _spec(text_model_type="inkling2_loop_text", ids=(5, 23, 41, 48), dflash2=True):
-+    # Inkling 2 Mini: 24 layers, a 12-layer core run 3 times, 48 visits.
-+    text = SimpleNamespace(
-+        model_type=text_model_type,
-+        loop_config={"num_passes": 3},
-+        num_loop_passes=3,
-+        num_layer_visits=48,
-+        hidden_size=2304,
-+    )
-+    draft_hf = SimpleNamespace(
-+        architectures=["DFlash2DraftModel" if dflash2 else "DFlashDraftModel"],
-+        hidden_size=2304,
-+        num_target_layers=48,
-+        dflash_config={"target_layer_ids": list(ids), "block_size": 8},
-+    )
-+    return SimpleNamespace(
-+        method="dflash",
-+        custom_method=None,
-+        num_speculative_tokens=None,
-+        target_model_config=SimpleNamespace(hf_text_config=text),
-+        draft_model_config=SimpleNamespace(
-+            hf_config=draft_hf,
-+            speculator_config_class=_DFLASH2 if dflash2 else _DFLASH,
-+        ),
-+    )
-+
-+
-+def _resolve(spec, method):
-+    """The config used to set up the draft, then the one that builds the
-+    speculator (as SpeculativeConfig runs them)."""
-+    spec.method = method
-+    configured = sc.get_method_config_class(spec)
-+    setup = sc._resolve_checkpoint_config_class(spec, configured)
-+    spec.method = "dflash"
-+    return setup, sc.get_speculator_config_class(spec)
-+
-+
-+@pytest.mark.parametrize("method", ["dflash", None])
-+@pytest.mark.parametrize("text_model_type", ["inkling2_model", "inkling2_loop_text"])
-+def test_inkling2_target_specializes_dflash2_drafts(text_model_type, method):
-+    setup, speculator = _resolve(_spec(text_model_type), method)
-+    assert setup is speculator is Inkling2DFlash2SpeculatorConfig
-+
-+
-+@pytest.mark.parametrize("method", ["dflash", None])
-+def test_other_drafts_and_targets_keep_their_speculator(method):
-+    # A DFlash (v1) draft of an Inkling2 target, as before this config.
-+    _, speculator = _resolve(_spec(dflash2=False), method)
-+    assert speculator is DFlashSpeculatorConfig
-+    spec = _spec(dflash2=False)
-+    with mock.patch.object(
-+        DFlashSpeculatorConfig, "adapt_draft_model_config"
-+    ) as generic:
-+        Inkling2DFlash2SpeculatorConfig.adapt_draft_model_config(spec)
-+    generic.assert_called_once_with(spec)
-+    # A DFlash2 draft of another target.
-+    assert _resolve(_spec("qwen3"), method)[1] is DFlash2SpeculatorConfig
-+
-+
-+def test_no_draft_yet_keeps_the_generic_speculator():
-+    # method="dflash" without a model: no draft config to inspect.
-+    spec = _spec()
-+    spec.draft_model_config = None
-+    assert Inkling2DFlash2SpeculatorConfig.specialize(spec) is DFlashSpeculatorConfig
-+
-+
-+def _adapt(spec):
-+    with mock.patch.object(DFlash2SpeculatorConfig, "adapt_draft_model_config"):
-+        Inkling2DFlash2SpeculatorConfig.adapt_draft_model_config(spec)
-+    return spec
-+
-+
-+def test_target_captures_the_draft_ids_without_the_dflash_shift():
-+    # The generic DFlash resolver adds 1 to target_layer_ids; Inkling2
-+    # captures the input of a visit, and its last id is the final-norm output.
-+    spec = _adapt(_spec())
-+    assert get_eagle3_aux_layers_from_config(spec) == (5, 23, 41, 48)
-+    assert spec.num_speculative_tokens == 7
-+
-+
-+def _reject(spec, match):
-+    with pytest.raises(ValueError, match=match):
-+        _adapt(spec)
-+
-+
-+@pytest.mark.parametrize(
-+    "ids", [(5, 23, 41, 47), (23, 5, 41, 48), (-1, 23, 41, 48), (48,)]
-+)
-+def test_rejects_ids_that_are_not_visits_then_the_final_norm(ids):
-+    _reject(_spec(ids=ids), "target_layer_ids")
-+
-+
-+def test_rejects_other_loop_passes():
-+    spec = _spec()
-+    spec.target_model_config.hf_text_config.num_loop_passes = 2
-+    _reject(spec, "loop passes")
-+
-+
-+@pytest.mark.parametrize(
-+    "field,value", [("hidden_size", 4608), ("num_target_layers", 24)]
-+)
-+def test_rejects_drafts_trained_for_another_target(field, value):
-+    spec = _spec()
-+    setattr(spec.draft_model_config.hf_config, field, value)
-+    _reject(spec, "another target")
-+
-+
-+def test_rejects_fewer_drafts_than_the_block_holds():
-+    spec = _spec()
-+    spec.num_speculative_tokens = 4
-+    _reject(spec, "num_speculative_tokens = 7")
-+
-+
-+def test_draft_embeds_through_the_target_norm():
-+    weight = torch.randn(10, 4)
-+    draft = SimpleNamespace(
-+        embed_tokens=torch.nn.Embedding.from_pretrained(weight),
-+        embed_norm=None,
-+        has_separate_mask_embedding=False,
-+        mask_token_id=9,
-+    )
-+    ids = torch.tensor([1, 9])
-+    torch.testing.assert_close(
-+        DFlashQwen3Model.embed_input_ids(draft, ids), weight[ids]
-+    )
-+    draft.embed_norm = torch.nn.RMSNorm(4, eps=1e-6)
-+    expected = draft.embed_norm(weight[ids])
-+    torch.testing.assert_close(DFlashQwen3Model.embed_input_ids(draft, ids), expected)
-+
-+
-+def test_soft_cap_after_correction_caps_the_summed_scores(
-+    dist_init, default_vllm_config
-+):
-+    torch.manual_seed(3)
-+    batch, steps, top_k, rank, hidden_size, vocab = 2, 3, 4, 8, 16, 32
-+    selector = CandidateSelector(
-+        hidden_size=hidden_size,
-+        vocab_size=vocab,
-+        rank=rank,
-+        top_k=top_k,
-+        params_dtype=torch.float32,
-+        prefix="candidate_selector",
-+        post_softcap=5.0,
-+    )
-+    for p in (selector.predecessor_codebook, selector.successor_codebook):
-+        p.data.normal_(0, 4)
-+    selector.hidden_projection.weight.data.normal_(0, 4)
-+    candidate_ids = torch.randint(vocab, (batch, steps, top_k))
-+    unary = torch.randn(batch, steps, top_k) * 10
-+    hidden = torch.randn(batch, steps, hidden_size)
-+    anchors = torch.randint(vocab, (batch,))
-+
-+    actual = selector(candidate_ids, unary, hidden, anchors)
-+    raw = _score_edges_reference(
-+        selector.predecessor_codebook,
-+        selector.successor_codebook,
-+        candidate_ids,
-+        unary,
-+        selector.hidden_projection(hidden),
-+        anchors,
-+        top_k,
-+    )
-+    torch.testing.assert_close(actual, 5.0 * torch.tanh(raw / 5.0))
-diff --git a/tests/parser/engine/test_inkling.py b/tests/parser/engine/test_inkling.py
-index 09290177e8..508df55e54 100644
---- a/tests/parser/engine/test_inkling.py
-+++ b/tests/parser/engine/test_inkling.py
-@@ -9,6 +9,7 @@ cases mirror the Rust unified parser's tests
- (`rust/src/parser/src/unified/inkling.rs`) where applicable.
- """
+diff --git a/tests/models/inkling2/test_attention.py b/tests/models/inkling2/test_attention.py
+index 8d6a239244..1fe45a89f4 100644
+--- a/tests/models/inkling2/test_attention.py
++++ b/tests/models/inkling2/test_attention.py
+@@ -167,8 +167,11 @@ def test_portable_attention_dequantizes_kv_before_mma(
  
-+import dataclasses
- import json
- 
- import pytest
-@@ -33,7 +34,12 @@ from vllm.parser.engine.registered_adapters import (
-     InklingParserToolAdapter,
- )
- from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
--from vllm.parser.inkling import InklingParser, _inkling_arg_converter, inkling_config
-+from vllm.parser.inkling import (
-+    InklingParser,
-+    _inkling_arg_converter,
-+    _inkling_arg_value_extender,
-+    inkling_config,
-+)
- from vllm.parser.parser_manager import ParserManager
- from vllm.sampling_params import SamplingParams
- from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
-@@ -261,6 +267,92 @@ class TestArgConverter:
-             _inkling_arg_converter('{"name":"x","args":[1]}', False)
+     actual = run(kv)
+     expected = run(kv.bfloat16())
++    # HyperInkling: SM8x E4M3 runs its MMAs in fp16, which round less than bf16.
++    fp8 = cache_dtype == torch.float8_e4m3fn
++    tol = 2e-3 if fp8 and not current_platform.supports_fp8() else 0
+     for observed, reference in zip(actual, expected):
+-        torch.testing.assert_close(observed, reference, atol=0, rtol=0)
++        torch.testing.assert_close(observed, reference, atol=tol, rtol=tol)
  
  
-+# Escapes, braces, non-ASCII and marker-like text that must stay inside the value.
-+LONG_ARG_LINE = 'if a < b: print("x\\y", {"k": [1, "}"]})  # <|end_message \u00e9\n'
-+
-+
-+def _long_tool_block(lines: int) -> str:
-+    args = json.dumps(
-+        {"path": "/repo/app.py", "mode": 644, "content": LONG_ARG_LINE * lines}
-+    )
-+    return _tool_block("write_file", args)
-+
-+
-+class TestArgValueExtender:
-+    """The open `args` object streams without re-running the converter."""
-+
-+    @pytest.mark.parametrize("chunk_size", [1, 7, 64])
-+    def test_long_call_streams_non_streaming_arguments(
-+        self, mock_tokenizer, mock_request, chunk_size
-+    ):
-+        text = _long_tool_block(lines=200)
-+
-+        results = _stream(InklingParser(mock_tokenizer), mock_request, text, chunk_size)
-+        result = InklingParser(mock_tokenizer).extract_tool_calls(text, mock_request)
-+
-+        assert (
-+            collect_tool_arguments(results) == result.tool_calls[0].function.arguments
-+        )
-+
-+    def test_conversions_do_not_grow_with_argument_length(
-+        self, mock_tokenizer, mock_request
-+    ):
-+        base = inkling_config()
-+
-+        def streaming_conversions(lines: int) -> int:
-+            calls = 0
-+
-+            def counting_converter(raw_args: str, partial: bool) -> str:
-+                nonlocal calls
-+                calls += partial
-+                return _inkling_arg_converter(raw_args, partial)
-+
-+            parser = InklingParser(
-+                mock_tokenizer,
-+                parser_engine_config=dataclasses.replace(
-+                    base, arg_converter=counting_converter
-+                ),
-+            )
-+            _stream(parser, mock_request, _long_tool_block(lines), 4)
-+            return calls
-+
-+        assert streaming_conversions(lines=20) == streaming_conversions(lines=200)
-+
-+    def test_string_extender_stops_at_closing_quote(self):
-+        extend = _inkling_arg_value_extender('{"name":"f","args":{"a":"x')
-+        assert extend is not None
-+        assert [extend(d) for d in ["{y}", '\\"', "z\\\\", '"']] == [
-+            "{y}",
-+            '\\"',
-+            "z\\\\",
-+            None,
-+        ]
-+
-+    def test_nested_extender_stops_when_value_closes(self):
-+        extend = _inkling_arg_value_extender('{"name":"f","args":{"a":{"b":"}')
-+        assert extend is not None
-+        assert [extend(d) for d in ['"', ',"c":[1,', "2]", "}"]] == [
-+            '"',
-+            ',"c":[1,',
-+            "2]",
-+            None,
-+        ]
-+
-+    @pytest.mark.parametrize(
-+        "raw_args",
-+        [
-+            '{"name":"f"',
-+            '{"name":"f","args":{"a":"x"}',
-+            '{"name":"f","args":{"a":"x","b',
-+            '{"name":"f","args":{"a":',
-+            '{"name":"f","args":{"a": ',
-+        ],
-+        ids=["args_not_started", "args_closed", "key", "value_not_started", "ws"],
-+    )
-+    def test_no_extender_unless_value_is_open(self, raw_args):
-+        assert _inkling_arg_value_extender(raw_args) is None
-+
-+
- class TestNonStreaming:
-     @pytest.mark.parametrize("suffix", ["", END_MESSAGE, END_SAMPLING])
-     def test_bare_text_after_model_opener(self, parser, mock_request, suffix):
+ @requires_sm90
 diff --git a/tests/v1/worker/test_extensible_kv_cache.py b/tests/v1/worker/test_extensible_kv_cache.py
-index 291608d16b..ebafc4910a 100644
+index dc257df0bc..a574c68cb3 100644
 --- a/tests/v1/worker/test_extensible_kv_cache.py
 +++ b/tests/v1/worker/test_extensible_kv_cache.py
 @@ -237,6 +237,22 @@ def test_measure_kv_cache_bytes():
@@ -487,10 +183,10 @@ index 291608d16b..ebafc4910a 100644
      assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
  
 diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
-index b1dcbf0732..570ce6e9c0 100644
+index a976f8421e..98d411628f 100644
 --- a/vllm/config/vllm.py
 +++ b/vllm/config/vllm.py
-@@ -792,8 +792,12 @@ class VllmConfig:
+@@ -798,8 +798,12 @@ class VllmConfig:
              or num_new_sampled_tokens <= 0
          ):
              return {decode_query_len: max_num_seqs}
@@ -504,10 +200,10 @@ index b1dcbf0732..570ce6e9c0 100644
              speculative_config.num_speculative_tokens_per_batch_size,
              vllm_max_batch_size=max_num_seqs,
 diff --git a/vllm/entrypoints/common/cli_args.py b/vllm/entrypoints/common/cli_args.py
-index 2fc4a478bb..ce1f78c084 100644
+index 8c221e579f..9381a75751 100644
 --- a/vllm/entrypoints/common/cli_args.py
 +++ b/vllm/entrypoints/common/cli_args.py
-@@ -345,11 +345,8 @@ class FrontendArgs(BaseFrontendArgs):
+@@ -351,11 +351,8 @@ class FrontendArgs(BaseFrontendArgs):
      """If provided, the server will require one of these keys to be presented in
      the header.
  
@@ -522,10 +218,10 @@ index 2fc4a478bb..ce1f78c084 100644
      for what it does and does not protect."""
      ssl_keyfile: str | None = None
 diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
-index 175fba3169..98127f9fb2 100644
+index ddf60d4c85..ea29872fbf 100644
 --- a/vllm/entrypoints/openai/chat_completion/serving.py
 +++ b/vllm/entrypoints/openai/chat_completion/serving.py
-@@ -759,6 +759,7 @@ class OpenAIServingChat(GenerateBaseServing):
+@@ -771,6 +771,7 @@ class OpenAIServingChat(GenerateBaseServing):
                              output.finish_reason is None
                              and logprobs is None
                              and (not request.return_token_ids or hide_stream_metadata)
@@ -597,7 +293,7 @@ index e105a731f0..7021badc4b 100644
              return response(scope, receive, send)
          return self.app(scope, receive, send)
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 83f31dcf20..f70a8fbeb2 100644
+index b5a83e53bf..cf949cc84e 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
 @@ -25,6 +25,7 @@ if TYPE_CHECKING:
@@ -608,7 +304,7 @@ index 83f31dcf20..f70a8fbeb2 100644
      VLLM_API_KEY: str | None = None
      VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
      S3_ACCESS_KEY_ID: str | None = None
-@@ -844,6 +845,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -824,6 +825,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "LOCAL_RANK": lambda: int(os.environ.get("LOCAL_RANK", "0")),
      # used to control the visible devices in the distributed setting
      "CUDA_VISIBLE_DEVICES": lambda: os.environ.get("CUDA_VISIBLE_DEVICES", None),
@@ -643,85 +339,6 @@ index ac6e386f28..600db54eda 100644
          if self.has_separate_mask_embedding and self.mask_token_id is not None:
              # Replace masked slots with the dedicated mask embedding.
              is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
-diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
-index 28a445fed0..7b5b4b5a67 100644
---- a/vllm/model_executor/models/qwen3_dflash2.py
-+++ b/vllm/model_executor/models/qwen3_dflash2.py
-@@ -474,9 +474,13 @@ class CandidateSelector(nn.Module):
-         top_k: int,
-         params_dtype: torch.dtype,
-         prefix: str,
-+        post_softcap: float | None = None,
-     ) -> None:
-         super().__init__()
-         self.top_k = top_k
-+        # Soft cap on the summed unary and edge scores (selector_softcap_mode
-+        # "after_correction"); None when the cap is on the unary logits alone.
-+        self.post_softcap = post_softcap
-         self.predecessor_codebook = nn.Parameter(
-             torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
-         )
-@@ -501,7 +505,7 @@ class CandidateSelector(nn.Module):
-         anchor_token_ids: torch.Tensor,
-     ) -> torch.Tensor:
-         hidden = self.hidden_projection(hidden_states)
--        return _score_edges(
-+        scores = _score_edges(
-             self.predecessor_codebook,
-             self.successor_codebook,
-             candidate_ids,
-@@ -510,6 +514,9 @@ class CandidateSelector(nn.Module):
-             anchor_token_ids,
-             self.top_k,
-         )
-+        if self.post_softcap is not None:
-+            scores = torch.tanh(scores / self.post_softcap) * self.post_softcap
-+        return scores
- 
- 
- class DFlash2Qwen3Model(DFlashQwen3Model):
-@@ -531,6 +538,14 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
-         self.input_embedding_scale = float(
-             draft_config.get("input_embedding_scale", 1.0)
-         )
-+        mode = draft_config.get("selector_softcap_mode", "before_correction")
-+        if mode not in ("before_correction", "after_correction"):
-+            raise ValueError(
-+                f"Unknown DFlash2 selector_softcap_mode {mode!r}; expected "
-+                "'before_correction' or 'after_correction'."
-+            )
-+        softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
-+        softcap = softcap if softcap > 0 else None
-         # Without its own tag the selector shares the draft head's compile cache.
-         with set_model_tag("dflash2_candidate_selector"):
-             self.candidate_selector = CandidateSelector(
-@@ -540,6 +555,7 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
-                 top_k=int(draft_config["selector_top_k"]),
-                 params_dtype=vllm_config.model_config.dtype,
-                 prefix=maybe_prefix(prefix, "candidate_selector"),
-+                post_softcap=softcap if mode == "after_correction" else None,
-             )
- 
-     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-@@ -556,12 +572,17 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
-         super().__init__(vllm_config=vllm_config, prefix=prefix)
-         draft_config = self.config.dflash_config
-         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
-+        softcap = softcap if softcap > 0 else None
-+        # The cap goes on the unary logits or, if the selector caps its summed
-+        # scores, nowhere here (the cap is monotonic: the same top-k).
-+        if self.model.candidate_selector.post_softcap is not None:
-+            softcap = None
-         # Candidates index the selector codebooks, which have the draft's
-         # vocabulary; the target's vocabulary can be larger.
-         self.candidate_logits_processor = LogitsProcessor(
-             min(vllm_config.model_config.get_vocab_size(), self.config.vocab_size),
-             scale=float(draft_config.get("output_multiplier", 1.0)),
--            soft_cap=softcap if softcap > 0 else None,
-+            soft_cap=softcap,
-         )
- 
-     def compute_candidates(
 diff --git a/vllm/models/inkling/nvidia/sconv_swa_attn.py b/vllm/models/inkling/nvidia/sconv_swa_attn.py
 index 47285b1129..e1b0d455b9 100644
 --- a/vllm/models/inkling/nvidia/sconv_swa_attn.py
@@ -901,7 +518,7 @@ index 47285b1129..e1b0d455b9 100644
 +            hit_alignment_tokens=vllm_config.cache_config.block_size,
          )
 diff --git a/vllm/models/inkling2/nvidia/attention.py b/vllm/models/inkling2/nvidia/attention.py
-index d1fdc61364..3081660a9e 100644
+index 9f2a2cb896..b0c33a0e0e 100644
 --- a/vllm/models/inkling2/nvidia/attention.py
 +++ b/vllm/models/inkling2/nvidia/attention.py
 @@ -3,6 +3,7 @@
@@ -925,7 +542,7 @@ index d1fdc61364..3081660a9e 100644
  from ..configs import Inkling2ModelConfig
  from .lora import add_linear_lora
 -from .ops import use_sm100_kernels
-+from .ops import is_sm8x, use_sm12x_path, use_sm100_kernels
++from .ops import use_sm12x_path, use_sm100_kernels
  from .ops.attention import (
      _INKLING2_FA4_REL_ATTENTION_KERNEL,
      gate_sink,
@@ -937,16 +554,18 @@ index d1fdc61364..3081660a9e 100644
  from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
  from .ops.sconv import attention_prologue, shift_rel_proj
  from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
-@@ -292,7 +293,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -292,16 +293,15 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          self.max_decode_query_len = max_decode_query_len(vllm_config)
          cache_dtype = vllm_config.cache_config.cache_dtype
          supported: tuple[str, ...] = ("auto", "bfloat16")
 -        if current_platform.is_device_capability_family(120):
 +        if use_sm12x_path():
              supported += ("float16", "fp8", "fp8_e4m3")
+-        elif not current_platform.has_device_capability(90):
+-            supported += ("fp8", "fp8_e4m3")  # SM8x (software E4M3 below SM89)
          if cache_dtype not in supported:
              raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
-@@ -300,6 +301,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         self.fp8_kv = cache_dtype in ("fp8", "fp8_e4m3")
          if cache_dtype == "float16" and vllm_config.speculative_config is not None:
              raise ValueError("Inkling2 FP16 KV requires speculative decoding disabled")
          self.kv_cache = torch.tensor([])
@@ -954,7 +573,7 @@ index d1fdc61364..3081660a9e 100644
          forward_context = vllm_config.compilation_config.static_forward_context
          if prefix in forward_context:
              raise ValueError(f"Duplicate layer name: {prefix}")
-@@ -309,6 +311,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -311,6 +311,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
  
      def process_weights_after_loading(self) -> None:
          self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
@@ -972,7 +591,7 @@ index d1fdc61364..3081660a9e 100644
  
      def get_attn_backend(self) -> type[AttentionBackend]:
          return Inkling2AttentionBackend
-@@ -331,6 +344,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -333,6 +344,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
      def _project(
          self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
      ) -> list[torch.Tensor]:
@@ -981,7 +600,7 @@ index d1fdc61364..3081660a9e 100644
          # ``linear`` on the weight bypasses the layer (and a LoRA wrapper's
          # forward), so the LoRA deltas are added here (no-op without LoRA).
          weight = self.qkvr.weight
-@@ -355,12 +370,30 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -357,6 +370,23 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          add_linear_lora(self.qkvr, v, x_v, [5])
          return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
  
@@ -1005,15 +624,7 @@ index d1fdc61364..3081660a9e 100644
      def _split_kv_cache(
          self, kv_cache: torch.Tensor
      ) -> tuple[torch.Tensor, torch.Tensor]:
-         if self.fp8_kv:
-             # Every loop pass owns byte storage containing unit-scale E4M3 KV.
--            kv_cache = kv_cache.view(torch.float8_e4m3fn)
-+            # SM8x has no FP8 type in Triton: raw bytes, `ops.e4m3`.
-+            kv_cache = kv_cache.view(torch.uint8 if is_sm8x() else torch.float8_e4m3fn)
-         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
-         return (
-             canonicalize_singleton_dim_strides(key_cache),
-@@ -403,6 +436,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -405,6 +435,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
              output,
              pass_idx,
          )
@@ -1451,7 +1062,7 @@ index bee8058353..daca53110a 100644
          up = self.controller_gain_forget[streams]
          if use_sm12x_bf16_ll_gemm(pair, down):
 diff --git a/vllm/models/inkling2/nvidia/model.py b/vllm/models/inkling2/nvidia/model.py
-index db9a9bc16b..cf72afb786 100644
+index 3e8ec87665..c9a2d6118e 100644
 --- a/vllm/models/inkling2/nvidia/model.py
 +++ b/vllm/models/inkling2/nvidia/model.py
 @@ -82,6 +82,25 @@ class Inkling2LogitsProcessor(LogitsProcessor):
@@ -1491,7 +1102,7 @@ index db9a9bc16b..cf72afb786 100644
              else "nvfp4"
          )
          self.mlp = Inkling2MoE(config, expert_format, config.layer_visit_ids(layer_id))
-@@ -811,9 +830,82 @@ class Inkling2ForConditionalGeneration(
+@@ -814,9 +833,82 @@ class Inkling2ForConditionalGeneration(
                  loaded.add(name)
          if self.visual is not None:
              loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}
@@ -1783,13 +1394,13 @@ index 93fe44c4a3..e96974721c 100644
          plan = experts.plan(x.shape[0])
          routing, quantized = route(
 diff --git a/vllm/models/inkling2/nvidia/ops/__init__.py b/vllm/models/inkling2/nvidia/ops/__init__.py
-index b2956da17e..1993d34801 100644
+index cf240f8a32..76a3fdef22 100644
 --- a/vllm/models/inkling2/nvidia/ops/__init__.py
 +++ b/vllm/models/inkling2/nvidia/ops/__init__.py
-@@ -40,3 +40,21 @@ def use_native_e4m3() -> bool:
+@@ -11,3 +11,21 @@ def use_sm100_kernels() -> bool:
      from vllm.platforms import current_platform
  
-     return current_platform.has_device_capability(90)
+     return current_platform.is_device_capability_family(100)
 +
 +
 +@functools.cache
@@ -1809,10 +1420,10 @@ index b2956da17e..1993d34801 100644
 +
 +    return current_platform.is_device_capability_family(80)
 diff --git a/vllm/models/inkling2/nvidia/ops/attention.py b/vllm/models/inkling2/nvidia/ops/attention.py
-index c8bc213285..a1670a8cc2 100644
+index 3a1a024cdf..e65dba635e 100644
 --- a/vllm/models/inkling2/nvidia/ops/attention.py
 +++ b/vllm/models/inkling2/nvidia/ops/attention.py
-@@ -390,7 +390,7 @@ def plan_decode_attention(
+@@ -395,7 +395,7 @@ def plan_decode_attention(
      gated output without the combine kernel); decode keeps one block per
      split up to twice the work of verify. Full layers give each request and
      KV head `num_sms / 8` splits, fewer once that exceeds 6 CTAs per SM,
@@ -1821,7 +1432,7 @@ index c8bc213285..a1670a8cc2 100644
      not the KV lengths, so it holds for every replay of a CUDA graph.
      """
      if max_query_len > _VERIFY_BLOCK_M // (num_heads // num_kv_heads):
-@@ -401,7 +401,9 @@ def plan_decode_attention(
+@@ -406,7 +406,9 @@ def plan_decode_attention(
          if work <= (16 if max_query_len <= 2 else 8):
              return triton.cdiv(rel_extent - 1, _FA4_BLOCK_N) + 1
          return 5 if work <= 16 else 3 if work <= 32 else 2 if work <= 64 else 1
@@ -1832,66 +1443,101 @@ index c8bc213285..a1670a8cc2 100644
  
  
  _EX2_ASM = tl.constexpr("ex2.approx.ftz.f32 $0, $1;")
-@@ -1378,5 +1380,5 @@ def _launch_rel_verify(
+@@ -1400,5 +1402,5 @@ def _launch_rel_verify(
          DRAFT=draft,
          WINDOW=window,
          num_warps=4,
 -        launch_pdl=True,
-+        launch_pdl=use_pdl(),
++        launch_pdl=current_platform.is_arch_support_pdl(),
      )
 diff --git a/vllm/models/inkling2/nvidia/ops/attention_sm90.py b/vllm/models/inkling2/nvidia/ops/attention_sm90.py
-index 3cac9b9605..9ad1cfff0e 100644
+index bccc6c1bde..c1a2598b08 100644
 --- a/vllm/models/inkling2/nvidia/ops/attention_sm90.py
 +++ b/vllm/models/inkling2/nvidia/ops/attention_sm90.py
-@@ -18,7 +18,10 @@ import torch
- 
- from vllm.triton_utils import tl, triton
- 
--from .e4m3 import _NATIVE_E4M3, _e4m3_f16, e4m3_arg
-+from .e4m3 import _NATIVE_E4M3, _e4m3_f16, e4m3_arg, e4m3_f16_scaled
-+
-+# SM8x E4M3 KV loads come back scaled by 2^-8 (`e4m3_f16_scaled`).
-+_U8_KV_SCALE = tl.constexpr(256.0)
- 
- # The query tile of tml_fa4 that shears the relative logits.
- _SHEAR_TILE = tl.constexpr(128)
-@@ -38,6 +41,15 @@ def _sigmoid(x):
+@@ -37,8 +37,19 @@ def _sigmoid(x):
  
  @triton.jit
  def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
 +    if ptr.dtype.element_ty == tl.uint8:
-+        # HyperInkling SM8x: the E4M3 cache as raw bytes, decoded in software.
++        # HyperInkling SM8x: a uint8 E4M3 cache, one byte per element shifted
++        # into fp16 (exponent bias 15 vs 7, hence 2^-8); the kernel runs these
++        # MMAs in fp16. NaN (0x7F) is not kept; the software encoder never
++        # writes it.
 +        codes = tl.load(
 +            ptr + offsets[:, None] + tl.arange(0, D)[None, :],
 +            mask=mask[:, None],
 +            other=0,
-+        )
-+        # fp16 holding value * 2^-8 (see `_U8_KV_SCALE` in the kernel).
-+        return e4m3_f16_scaled(codes)
++        ).to(tl.int32)
++        bits = ((codes & 0x7F) << 7) | ((codes & 0x80) << 8)
++        return bits.to(tl.uint16).to(tl.float16, bitcast=True)
      # Load each E4M3 pair once, retaining 16-bit packing for BF16 MMA order.
+-    # A uint8 cache (no native E4M3 cvt, SM8x) decodes at 2^-8 scale.
      half = tl.arange(0, D // 2)
      pair = tl.load(
-@@ -151,6 +163,11 @@ def _rel_attention_kernel(
-         rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
+         ptr.to(tl.pointer_type(tl.uint16))
+@@ -47,35 +58,14 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
+         mask=mask[:, None],
+         other=0,
+     )
+-    if ptr.dtype.element_ty == tl.uint8:
+-        # Shift each byte into FP16 (exponent bias 15 vs 7, hence 2^-8).
+-        # NaN (0x7F) is not kept; the software encoder never writes it.
+-        lo, hi = tl.inline_asm_elementwise(
+-            """{
+-            .reg .b32 t, s, m;
+-            cvt.u32.u16 t, $2;
+-            prmt.b32 t, t, 0, 0x1404;
+-            and.b32 s, t, 0x80008000;
+-            and.b32 m, t, 0x7F007F00;
+-            shr.u32 m, m, 1;
+-            or.b32 t, s, m;
+-            mov.b32 {$0, $1}, t;
+-            }""",
+-            "=h,=h,h",
+-            [pair],
+-            dtype=(tl.float16, tl.float16),
+-            is_pure=True,
+-            pack=1,
+-        )
+-    else:
+-        lo, hi = tl.inline_asm_elementwise(
+-            "{ .reg .b32 pair; cvt.rn.f16x2.e4m3x2 pair, $2; mov.b32 {$0, $1}, pair; }",
+-            "=h,=h,h",
+-            [pair],
+-            dtype=(tl.float16, tl.float16),
+-            is_pure=True,
+-            pack=1,
+-        )
++    lo, hi = tl.inline_asm_elementwise(
++        "{ .reg .b32 pair; cvt.rn.f16x2.e4m3x2 pair, $2; mov.b32 {$0, $1}, pair; }",
++        "=h,=h,h",
++        [pair],
++        dtype=(tl.float16, tl.float16),
++        is_pure=True,
++        pack=1,
++    )
+     return tl.interleave(lo, hi).to(dtype)
  
-     qk_scale = softmax_scale * LOG2E
-+    U8_KV: tl.constexpr = K.dtype.element_ty == tl.uint8
-+    if U8_KV:
-+        # fp16 MMAs against the scaled fp16 keys / values.
-+        q = q.to(tl.float16)
-+        qk_scale = qk_scale * _U8_KV_SCALE
-     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
-     l_i = tl.zeros([BLOCK_M], tl.float32)
-     acc = tl.zeros([BLOCK_M, D], tl.float32)
-@@ -199,6 +216,8 @@ def _rel_attention_kernel(
-         m_i = m_new
  
-     empty = l_i == 0.0
-+    if U8_KV:
-+        acc = acc * _U8_KV_SCALE
-     o = acc / tl.where(empty, 1.0, l_i)[:, None]
-     lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
-     if MODE == 0:
+@@ -162,6 +152,8 @@ def _rel_attention_kernel(
+         mask=row_valid[:, None],
+         other=0.0,
+     )
++    if K.dtype.element_ty == tl.uint8:
++        q = q.to(tl.float16)  # HyperInkling: fp16 MMAs against the SM8x E4M3 decode
+     if not DRAFT:
+         tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
+         rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
+@@ -315,7 +307,8 @@ def rel_attention(
+         lse = out
+     block_m = _block_m(max_query_len, group)
+     num_stages = 2
+-    if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
++    # A uint8 cache is E4M3 too (HyperInkling's draft caches).
++    if key_cache.element_size() == 1 and not current_platform.supports_fp8():
+         # SM8x: software E4M3 decode at 2^-8 (K rescaled here, V in the
+         # kernel). Its extra registers spill at BLOCK_M 128, and at 64 with
+         # two stages.
 diff --git a/vllm/models/inkling2/nvidia/ops/bgemv.py b/vllm/models/inkling2/nvidia/ops/bgemv.py
 new file mode 100644
 index 0000000000..849d2e8263
@@ -2155,34 +1801,16 @@ index 293c39f635..c0f8c263f5 100644
              positions,
              x.stride(0),
              0,
-diff --git a/vllm/models/inkling2/nvidia/ops/e4m3.py b/vllm/models/inkling2/nvidia/ops/e4m3.py
-index 808c0db47c..ca73718fa8 100644
---- a/vllm/models/inkling2/nvidia/ops/e4m3.py
-+++ b/vllm/models/inkling2/nvidia/ops/e4m3.py
-@@ -95,3 +95,13 @@ def cast_store(x, dtype: tl.constexpr):
-     """`x` cast to pointer element type `dtype`, where uint8 stands for e4m3
-     below SM90."""
-     return _e4m3_bits(x.to(tl.float32)) if dtype == tl.uint8 else x.to(dtype)
-+
-+
-+@triton.jit
-+def e4m3_f16_scaled(b):
-+    """uint8 e4m3 codes -> fp16 holding value * 2**-8, exactly, subnormals
-+    included: the code's exponent and mantissa bits moved into the fp16
-+    fields. Callers fold the 2**8 back in (HyperInkling's SM8x KV decode)."""
-+    x = b.to(tl.int32)
-+    bits = ((x & 0x7F) << 7) | ((x & 0x80) << 8)
-+    return bits.to(tl.uint16).to(tl.float16, bitcast=True)
 diff --git a/vllm/models/inkling2/nvidia/ops/linear.py b/vllm/models/inkling2/nvidia/ops/linear.py
-index cc5c0db327..73f0893c99 100644
+index c87511e0c7..03aa0db462 100644
 --- a/vllm/models/inkling2/nvidia/ops/linear.py
 +++ b/vllm/models/inkling2/nvidia/ops/linear.py
-@@ -238,7 +238,7 @@ def k_group_partials(
+@@ -242,7 +242,7 @@ def k_group_partials(
              num_warps=4 if block_n == 64 else 8,
-             num_stages=2 if sm120 else 4 if block_n == 64 else 3,
+             num_stages=2 if small_smem else 4 if block_n == 64 else 3,
              enable_fp_fusion=False,
 -            launch_pdl=True,
-+            launch_pdl=use_pdl(),
++            launch_pdl=current_platform.is_arch_support_pdl(),
          )
          return out
      block_m = 16 if tokens <= 128 else 64
@@ -2548,10 +2176,10 @@ index 0000000000..2da3cb057a
 +            for x, (lo, hi) in zip(inputs, col_ranges)
 +        ]
 diff --git a/vllm/models/inkling2/nvidia/ops/ll_gemm_sm120.py b/vllm/models/inkling2/nvidia/ops/ll_gemm_sm120.py
-index 9c5fe9ce3c..f6551a7e9e 100644
+index 9c5fe9ce3c..21ded4c8b3 100644
 --- a/vllm/models/inkling2/nvidia/ops/ll_gemm_sm120.py
 +++ b/vllm/models/inkling2/nvidia/ops/ll_gemm_sm120.py
-@@ -1,18 +1,21 @@
+@@ -1,7 +1,8 @@
  # SPDX-License-Identifier: Apache-2.0
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 -"""Low-M BF16 tensor-core projections for SM120/SM121: batched `x @ w.T` with
@@ -2562,21 +2190,17 @@ index 9c5fe9ce3c..f6551a7e9e 100644
  
  import functools
  from typing import NamedTuple
- 
- import torch
- 
--from vllm.platforms import current_platform
- from vllm.triton_utils import tl, triton
+@@ -13,6 +14,9 @@ from vllm.triton_utils import tl, triton
  from vllm.utils.platform_utils import num_compute_units
  from vllm.utils.torch_utils import current_stream
  
-+from . import use_pdl, use_sm12x_path
++from . import use_sm12x_path
 +from .pdl import gdc_launch_dependents, gdc_wait
 +
  MAX_M = 16
  _MP = 16
  _MAX_TILES = 4096
-@@ -45,7 +48,7 @@ def _ll_gemm_kernel(
+@@ -45,7 +49,7 @@ def _ll_gemm_kernel(
      `s`. With `SPLIT > 1` it writes fp32 partials to `P` `[SPLIT, B, MP, N]`;
      the last of the tile's programs to finish (counted in `C`, reset to 0
      after) sums them in split order, so results are deterministic."""
@@ -2585,7 +2209,7 @@ index 9c5fe9ce3c..f6551a7e9e 100644
      pid_n = tl.program_id(0)
      b = tl.program_id(1)
      s = tl.program_id(2)
-@@ -90,7 +93,7 @@ def _ll_gemm_kernel(
+@@ -90,7 +94,7 @@ def _ll_gemm_kernel(
              acc.to(Y.dtype.element_ty),
              (rows[:, None] < M) & (cols[None, :] < N),
          )
@@ -2594,7 +2218,7 @@ index 9c5fe9ce3c..f6551a7e9e 100644
  
  
  @triton.jit
-@@ -128,7 +131,7 @@ def _qkv_bmm_kernel(
+@@ -128,7 +132,7 @@ def _qkv_bmm_kernel(
      """Columns `[0, S1)` of `Y` are `XQ @ W.T`, `[S1, S2)` `XK` and `[S2, N)`
      `XV`. A tile spanning a boundary runs both inputs' dots and picks per
      column (the second input's loads hit L2)."""
@@ -2603,7 +2227,7 @@ index 9c5fe9ce3c..f6551a7e9e 100644
      n0 = tl.program_id(0) * BN
      n1 = tl.minimum(n0 + BN, N) - 1
      b_lo = (n0 >= S1).to(tl.int32) + (n0 >= S2).to(tl.int32)
-@@ -159,7 +162,7 @@ def _qkv_bmm_kernel(
+@@ -159,7 +163,7 @@ def _qkv_bmm_kernel(
          acc.to(Y.dtype.element_ty),
          (rows[:, None] < M) & (cols[None, :] < N),
      )
@@ -2612,16 +2236,16 @@ index 9c5fe9ce3c..f6551a7e9e 100644
  
  
  class _Config(NamedTuple):
-@@ -237,7 +240,7 @@ def _ll_gemm(
+@@ -237,7 +241,7 @@ def _ll_gemm(
          MP=_MP,
          num_warps=cfg.num_warps,
          num_stages=cfg.num_stages,
 -        launch_pdl=True,
-+        launch_pdl=use_pdl(),
++        launch_pdl=current_platform.is_arch_support_pdl(),
      )
  
  
-@@ -252,7 +255,7 @@ def use_qkv_bmm(
+@@ -252,7 +256,7 @@ def use_qkv_bmm(
          and x_q.shape == x_k.shape == x_v.shape
          and x_q.dtype == x_k.dtype == x_v.dtype == w.dtype == torch.bfloat16
          and x_q.stride(1) == x_k.stride(1) == x_v.stride(1) == w.stride(1) == 1
@@ -2630,16 +2254,16 @@ index 9c5fe9ce3c..f6551a7e9e 100644
      )
  
  
-@@ -301,7 +304,7 @@ def qkv_bmm(
+@@ -301,7 +305,7 @@ def qkv_bmm(
          MP=_MP,
          num_warps=4,
          num_stages=4,
 -        launch_pdl=True,
-+        launch_pdl=use_pdl(),
++        launch_pdl=current_platform.is_arch_support_pdl(),
      )
      return out
  
-@@ -358,5 +361,5 @@ def use_sm12x_bf16_ll_gemm(
+@@ -358,5 +362,5 @@ def use_sm12x_bf16_ll_gemm(
                  and bias.stride(0) == 1
              )
          )
@@ -3215,14 +2839,16 @@ index 0000000000..f25fa1f5a6
 +            topk_weights, block_m, 1, rows, self.hidden_size, self.intermediate_size,
 +        )  # fmt: skip
 diff --git a/vllm/models/inkling2/nvidia/ops/moe_sm120.py b/vllm/models/inkling2/nvidia/ops/moe_sm120.py
-index 8a438dd37a..6b5c51a0f4 100644
+index 8a438dd37a..566c2d2a5b 100644
 --- a/vllm/models/inkling2/nvidia/ops/moe_sm120.py
 +++ b/vllm/models/inkling2/nvidia/ops/moe_sm120.py
-@@ -10,7 +10,9 @@ import torch
+@@ -8,9 +8,11 @@ R8c4/R128c4 layout and its four-or-six quantization and outer row scales.
  
+ import torch
+ 
++from vllm.platforms import current_platform
  from vllm.triton_utils import tl, triton
  
-+from . import use_pdl
  from .block_scales import _scale_offsets
 +from .pdl import gdc_wait
  from .trtllm_bmm import ExpertPlan
@@ -3242,15 +2868,43 @@ index 8a438dd37a..6b5c51a0f4 100644
              num_warps=num_warps,
              num_stages=3,
 -            launch_pdl=True,
-+            launch_pdl=use_pdl(),
++            launch_pdl=current_platform.is_arch_support_pdl(),
          )
          return out
      assert weight.dtype == torch.uint8
+diff --git a/vllm/models/inkling2/nvidia/ops/pdl.py b/vllm/models/inkling2/nvidia/ops/pdl.py
+new file mode 100644
+index 0000000000..862b939903
+--- /dev/null
++++ b/vllm/models/inkling2/nvidia/ops/pdl.py
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""HyperInkling: PDL (griddepcontrol) calls of the SM12x Triton kernels, which
++SM8x also runs, compiled out below SM90: there launches are stream ordered and
++need no wait."""
++
++from vllm.platforms import current_platform
++from vllm.triton_utils import tl, triton
++
++_PDL = tl.constexpr(current_platform.has_device_capability(90))
++
++
++@triton.jit
++def gdc_wait():
++    if _PDL:
++        tl.extra.cuda.gdc_wait()
++
++
++@triton.jit
++def gdc_launch_dependents():
++    if _PDL:
++        tl.extra.cuda.gdc_launch_dependents()
 diff --git a/vllm/models/inkling2/nvidia/ops/sconv.py b/vllm/models/inkling2/nvidia/ops/sconv.py
-index 7b2fd6d9ae..de5d76d81b 100644
+index f4574fcaae..96d02bafab 100644
 --- a/vllm/models/inkling2/nvidia/ops/sconv.py
 +++ b/vllm/models/inkling2/nvidia/ops/sconv.py
-@@ -264,7 +264,8 @@ def _conv(
+@@ -263,7 +263,8 @@ def _conv(
          + (safe_slot % N)[:, None] * stride_c_n
          + cache_col[None, :]
      )
@@ -3565,28 +3219,19 @@ index 6beae2b0d5..4a9870acea 100644
 +        y = self.w4(x.reshape(-1, x.shape[-1])).view(*x.shape[:-1], -1)
 +        return y if bias is None else y + bias
 diff --git a/vllm/models/inkling2/speculator_config.py b/vllm/models/inkling2/speculator_config.py
-index 0d367f8309..ac400c40ee 100644
+index d2cdfc1b21..f3bac416dd 100644
 --- a/vllm/models/inkling2/speculator_config.py
 +++ b/vllm/models/inkling2/speculator_config.py
-@@ -1,9 +1,15 @@
+@@ -1,6 +1,7 @@
  # SPDX-License-Identifier: Apache-2.0
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 -from typing import TYPE_CHECKING
 +import os
 +from typing import TYPE_CHECKING, ClassVar
  
--from vllm.platforms import current_platform
-+from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-+from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
- from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
-+from vllm.v1.worker.gpu.spec_decode.speculator_config import (
-+    SpeculatorConfig,
-+    _get_draft_declared_config_class,
-+)
- 
- if TYPE_CHECKING:
-     from vllm.config import SpeculativeConfig
-@@ -11,14 +17,99 @@ if TYPE_CHECKING:
+ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+ from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+@@ -16,12 +17,19 @@ if TYPE_CHECKING:
  
  class Inkling2DSparkSpeculatorConfig(DSparkSpeculatorConfig):
      speculator_class = "vllm.models.inkling2.speculator.Inkling2DSparkSpeculator"
@@ -3597,98 +3242,31 @@ index 0d367f8309..ac400c40ee 100644
 +    )
  
      @classmethod
-     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
-         super().adapt_draft_model_config(spec)
--        if current_platform.is_device_capability_family(120):
-+        from vllm.models.inkling2.nvidia.ops import use_sm12x_path
-+
-+        if use_sm12x_path():
-             # The target's clipped, unit-scale FP8 cache does not describe the
-             # draft's unnormalized values. Keep the draft cache in BF16.
-             if spec.kv_cache_dtype is None:
-                 spec.kv_cache_dtype = "auto"
-             elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
-                 raise ValueError("Inkling2 DSpark on SM12 requires BF16 draft KV")
-+
-+
-+class Inkling2DFlash2SpeculatorConfig(DFlash2SpeculatorConfig):
-+    """DFlash2 drafts of Inkling2 (e.g. incoai/Inkling-2-Mini-DFlash2); other
-+    DFlash drafts keep the speculator they declare."""
-+
+     def apply_options(cls, spec: "SpeculativeConfig") -> None:
+         # Not `adapt_draft_model_config`: with an explicit method="dspark",
+         # that hook runs on the generic DSpark config, not this one.
+         super().apply_options(spec)
++        if os.environ.get("HYPERINKLING_DRAFT_KV_FP8") == "1":
++            return  # HyperInkling: the draft on the target's E4M3 cache (dspark.py)
+         # The target's clipped, unit-scale FP8 cache does not describe the
+         # draft's unnormalized values. Keep the draft cache in BF16.
+         if spec.kv_cache_dtype is None:
+@@ -34,6 +42,13 @@ class Inkling2DFlash2SpeculatorConfig(DFlash2SpeculatorConfig):
+     """DFlash2 drafts of Inkling2 (e.g. incoai/Inkling-2-Mini-DFlash2); other
+     DFlash drafts keep the speculator they declare."""
+ 
++    # HyperInkling: the target's embed_norm, block attention, INT4 draft linears.
 +    speculator_class = "vllm.models.inkling2.speculator.Inkling2DFlash2Speculator"
 +    # HYPERINKLING_LOOKUP, as for DSpark.
 +    prefer_dense_token_history: ClassVar[bool] = (
 +        os.environ.get("HYPERINKLING_LOOKUP") == "1"
 +    )
 +
-+    @staticmethod
-+    def _is_dflash2(spec: "SpeculativeConfig") -> bool:
-+        draft = spec.draft_model_config
-+        if draft is None:
-+            return False
-+        return "DFlash2DraftModel" in (
-+            getattr(draft.hf_config, "architectures", None) or []
-+        )
-+
-+    @classmethod
-+    def specialize(cls, spec: "SpeculativeConfig") -> type[SpeculatorConfig]:
-+        if cls._is_dflash2(spec):
-+            return cls
-+        # What the generic DFlash config resolves to without this one.
-+        declared = _get_draft_declared_config_class(spec)
-+        if declared is not None and issubclass(declared, DFlashSpeculatorConfig):
-+            return declared
-+        return DFlashSpeculatorConfig
-+
-+    @classmethod
-+    def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
-+        if not cls._is_dflash2(spec):
-+            DFlashSpeculatorConfig.adapt_draft_model_config(spec)
-+            return
-+        super().adapt_draft_model_config(spec)
-+        draft = spec.draft_model_config.hf_config
-+        dflash_config = draft.dflash_config
-+        text = spec.target_model_config.hf_text_config
-+        loop = text.loop_config
-+        if loop is not None and text.num_loop_passes != loop["num_passes"]:
-+            raise ValueError(
-+                "Inkling2 DFlash2 drafts read hidden states at fixed layer visits; "
-+                f"serve them at the checkpoint's {loop['num_passes']} loop passes"
-+            )
-+        if (
-+            draft.hidden_size != text.hidden_size
-+            or getattr(draft, "num_target_layers", text.num_layer_visits)
-+            != text.num_layer_visits
-+        ):
-+            raise ValueError(
-+                "This DFlash2 draft was trained for another target: its "
-+                "hidden_size or num_target_layers differs from Inkling2's "
-+                f"({text.hidden_size}, {text.num_layer_visits} layer visits)"
-+            )
-+        features = list(dflash_config.get("target_layer_ids") or [])
-+        if (
-+            len(features) < 2
-+            or features[0] < 0
-+            or features != sorted(set(features))
-+            or features[-1] != text.num_layer_visits
-+        ):
-+            raise ValueError(
-+                "Inkling2 DFlash2 target_layer_ids must be sorted target layer "
-+                "visits followed by num_layer_visits (the final-norm output)"
-+            )
-+        # The target captures the input of each listed visit and appends its
-+        # final-norm output, which the last id names: no DFlash +1 shift.
-+        draft.eagle_aux_hidden_state_layer_ids = features
-+        num_spec = int(dflash_config["block_size"]) - 1
-+        if spec.num_speculative_tokens is None:
-+            spec.num_speculative_tokens = num_spec
-+        elif spec.num_speculative_tokens != num_spec:
-+            raise ValueError(
-+                f"Inkling2 DFlash2 requires num_speculative_tokens = {num_spec} "
-+                "(the draft's block_size - 1)"
-+            )
+     @staticmethod
+     def _is_dflash2(spec: "SpeculativeConfig") -> bool:
+         draft = spec.draft_model_config
 diff --git a/vllm/parser/inkling.py b/vllm/parser/inkling.py
-index d1edad1cb9..930b9daa0f 100644
+index 28978eb954..dd98c7b0cf 100644
 --- a/vllm/parser/inkling.py
 +++ b/vllm/parser/inkling.py
 @@ -26,16 +26,24 @@ from __future__ import annotations
@@ -3716,12 +3294,7 @@ index d1edad1cb9..930b9daa0f 100644
  )
  
  from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
-@@ -44,11 +52,12 @@ from vllm.parser.abstract_parser import structured_outputs_to_format
- from vllm.parser.engine.events import EventType
- from vllm.parser.engine.parser_engine import ParserEngine
- from vllm.parser.engine.parser_engine_config import (
-+    ArgValueExtender,
-     ParserEngineConfig,
+@@ -49,7 +57,7 @@ from vllm.parser.engine.parser_engine_config import (
      ParserState,
      Transition,
  )
@@ -3730,7 +3303,7 @@ index d1edad1cb9..930b9daa0f 100644
  from vllm.renderers.inkling_encoding import (
      AUDIO_END,
      CONTENT_AUDIO_INPUT,
-@@ -101,6 +110,9 @@ INKLING_CONTROL_TOKENS = (
+@@ -102,6 +110,9 @@ INKLING_CONTROL_TOKENS = (
  )
  
  
@@ -3740,7 +3313,7 @@ index d1edad1cb9..930b9daa0f 100644
  def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
      """Carve the `args` object out of the tool-call JSON wrapper.
  
-@@ -110,14 +122,139 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
+@@ -111,14 +122,82 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
      converter, `_compute_arg_delta` streams the wrapper verbatim into
      the OpenAI `arguments` field (`converter is None -> raw delta`,
      unconditionally; `stream_arg_deltas=False` does not stop it).
@@ -3808,91 +3381,39 @@ index d1edad1cb9..930b9daa0f 100644
 +
 +
 +def _any_tool_payload(functions: list) -> Format:
-+    """Any JSON arguments, unless a tool is strict: then each tool's own payload."""
++    """A call to one of the request's tools with any JSON arguments, unless a
++    tool is strict: then each tool's own payload."""
 +    if any(getattr(f, "strict", None) for f in functions):
 +        return _one_of([_tool_payload(f) for f in functions])
++    names = sorted({f.name for f in functions})
 +    return JSONSchemaFormat(
 +        json_schema={
 +            "type": "object",
-+            "properties": {"name": {"type": "string"}, "args": {"type": "object"}},
++            "properties": {
++                "name": {"type": "string", "enum": names},
++                "args": {"type": "object"},
++            },
 +            "required": ["name", "args"],
 +            "additionalProperties": False,
 +        }
 +    )
-+
-+
-+def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
-+    """Extend the open trailing value of the `args` object until it closes.
-+
-+    `_inkling_arg_converter` returns a verbatim span of `raw_args`, so while
-+    the last member value is open every delta appends to the converted JSON
-+    as is: a string streams it, other values are held by the engine without
-+    re-running the converter. Returns None before the value starts, so the
-+    converter decides whether a string value may stream.
-+    """
+ 
+ 
+ def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
+@@ -130,9 +209,10 @@ def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
+     re-running the converter. Returns None before the value starts, so the
+     converter decides whether a string value may stream.
+     """
+-    span = extract_json_member_object(raw_args, "args")
+-    if span is None:
 +    bounds = find_json_member_object(raw_args, "args")
 +    if bounds is None:
-+        return None
+         return None
 +    span = raw_args[bounds[0] : bounds[1]]
-+    depth = 0
-+    in_string = escape = in_value = False
-+    for ch in span:
-+        if in_string:
-+            if escape:
-+                escape = False
-+            elif ch == "\\":
-+                escape = True
-+            elif ch == '"':
-+                in_string = False
-+        elif ch == '"':
-+            in_string = True
-+        elif ch in "{[":
-+            depth += 1
-+        elif ch in "}]":
-+            depth -= 1
-+        elif depth == 1 and ch in ":,":
-+            in_value = ch == ":"
-+    if depth < 1 or not in_value or span[-1] in ": \t\r\n":
-+        return None
-+    is_string = in_string and depth == 1
-+
-+    def extend(delta: str) -> str | None:
-+        nonlocal depth, in_string, escape
-+        for ch in delta:
-+            if in_string:
-+                if escape:
-+                    escape = False
-+                elif ch == "\\":
-+                    escape = True
-+                elif ch == '"':
-+                    in_string = False
-+                    if is_string:
-+                        return None
-+            elif ch == '"':
-+                in_string = True
-+            elif ch in "{[":
-+                depth += 1
-+            elif ch in "}]":
-+                depth -= 1
-+                if depth <= 1:
-+                    return None
-+            elif depth == 1 and ch in ", \t\r\n":
-+                return None
-+        return delta
-+
-+    return extend
- 
- 
- @functools.cache
-@@ -244,6 +381,7 @@ def inkling_config() -> ParserEngineConfig:
-         token_id_terminals={},
-         transitions=transitions,
-         arg_converter=_inkling_arg_converter,
-+        arg_value_extender=_inkling_arg_value_extender,
-         stream_arg_deltas=True,
-         tool_args_json=True,
-         strip_trailing_reasoning_whitespace=True,
-@@ -283,12 +421,17 @@ class InklingParser(ParserEngine):
+     depth = 0
+     in_string = escape = in_value = False
+     for ch in span:
+@@ -346,12 +426,17 @@ class InklingParser(ParserEngine):
              return request
          structured_outputs = request.extract_structured_outputs()
          if structured_outputs is None or (
@@ -3913,7 +3434,7 @@ index d1edad1cb9..930b9daa0f 100644
          json_format = structured_outputs_to_format(structured_outputs)
  
          vocab = self.vocab
-@@ -308,13 +451,9 @@ class InklingParser(ParserEngine):
+@@ -371,13 +456,9 @@ class InklingParser(ParserEngine):
              )
          output_format: Format
          if prefix is None:
@@ -3928,7 +3449,7 @@ index d1edad1cb9..930b9daa0f 100644
                      model,
                      text,
                      json_format,
-@@ -323,7 +462,88 @@ class InklingParser(ParserEngine):
+@@ -386,7 +467,88 @@ class InklingParser(ParserEngine):
              )
          else:
              output_format = SequenceFormat(elements=[json_format, end])
@@ -4018,7 +3539,7 @@ index d1edad1cb9..930b9daa0f 100644
          grammar = StructuredOutputsParams(structural_tag=json.dumps(tag.model_dump()))
          if isinstance(request, ChatCompletionRequest):
              request.structured_outputs = grammar
-@@ -331,7 +551,6 @@ class InklingParser(ParserEngine):
+@@ -394,7 +556,6 @@ class InklingParser(ParserEngine):
          else:
              request._parser_structured_outputs = grammar
          request._grammar_from_parser = True
@@ -4057,10 +3578,10 @@ index 4a771be285..90aaf2cec7 100644
              depth += 1
          elif ch in "}]":
 diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
-index 91f9e26ffd..4a3a61bca3 100644
+index f353aea0c9..78882a228e 100644
 --- a/vllm/v1/core/kv_cache_manager.py
 +++ b/vllm/v1/core/kv_cache_manager.py
-@@ -501,6 +501,9 @@ class KVCacheManager:
+@@ -538,6 +538,9 @@ class KVCacheManager:
                  "computed tokens to adopt"
              )
  
@@ -4071,10 +3592,10 @@ index 91f9e26ffd..4a3a61bca3 100644
              new_computed_block_list = new_computed_blocks.blocks
              if self.retained_hit_group_ids:
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 0373c64773..34caff71d1 100644
+index e27b0ab855..f22a1929a6 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -84,6 +84,10 @@ from vllm.v1.metrics.stats import (
+@@ -91,6 +91,10 @@ from vllm.v1.metrics.stats import (
  )
  from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
  from vllm.v1.request import Request, RequestStatus, StreamingUpdate
@@ -4085,7 +3606,7 @@ index 0373c64773..34caff71d1 100644
  from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
  from vllm.v1.spec_decode.metrics import SpecDecodingStats
  from vllm.v1.structured_output import StructuredOutputManager
-@@ -357,6 +361,10 @@ class Scheduler(SchedulerInterface):
+@@ -375,6 +379,10 @@ class Scheduler(SchedulerInterface):
                  vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                  vllm_num_speculative_tokens=self.num_spec_tokens,
              )
@@ -4096,7 +3617,7 @@ index 0373c64773..34caff71d1 100644
  
          self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
  
-@@ -1751,9 +1759,11 @@ class Scheduler(SchedulerInterface):
+@@ -1788,9 +1796,11 @@ class Scheduler(SchedulerInterface):
          # Dynamic speculative decoding: compute optimal K
          num_spec_tokens_to_schedule = self.num_spec_tokens
          if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
@@ -4111,7 +3632,7 @@ index 0373c64773..34caff71d1 100644
  
          scheduler_output = SchedulerOutput(
              scheduled_new_reqs=new_reqs_data,
-@@ -2331,6 +2341,22 @@ class Scheduler(SchedulerInterface):
+@@ -2394,6 +2404,22 @@ class Scheduler(SchedulerInterface):
          )
          return GrammarOutput(structured_output_request_ids, bitmask)
  
@@ -4134,7 +3655,7 @@ index 0373c64773..34caff71d1 100644
      def update_from_output(
          self,
          scheduler_output: SchedulerOutput,
-@@ -2343,6 +2369,10 @@ class Scheduler(SchedulerInterface):
+@@ -2412,6 +2438,10 @@ class Scheduler(SchedulerInterface):
              model_runner_output.prompt_token_id_logprobs_dict
          )
          num_scheduled_tokens = scheduler_output.num_scheduled_tokens
@@ -4145,7 +3666,7 @@ index 0373c64773..34caff71d1 100644
          num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
          num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
          pooler_outputs = model_runner_output.pooler_output
-@@ -2452,6 +2482,8 @@ class Scheduler(SchedulerInterface):
+@@ -2521,6 +2551,8 @@ class Scheduler(SchedulerInterface):
                  num_sampled = self.num_sampled_tokens_per_step
                  num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                  num_rejected = len(scheduled_spec_token_ids) - num_accepted
@@ -4155,10 +3676,10 @@ index 0373c64773..34caff71d1 100644
                  # scheduling, num_output_placeholders, which covers the spec
                  # tokens). A stale rejection count predates the preemption
 diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
-index 84dfa53f19..e3921fc6db 100644
+index ae88ebf3d1..36b2ea44e1 100644
 --- a/vllm/v1/core/single_type_kv_cache_manager.py
 +++ b/vllm/v1/core/single_type_kv_cache_manager.py
-@@ -277,6 +277,10 @@ class SingleTypeKVCacheManager(ABC):
+@@ -280,6 +280,10 @@ class SingleTypeKVCacheManager(ABC):
              and num_local_computed_tokens % self.block_size != 0
          )
  
@@ -4170,10 +3691,10 @@ index 84dfa53f19..e3921fc6db 100644
          """Return a reservation, or None to use the allocation-based admission check."""
          return None
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index 56cfeddefc..bfe460a0a9 100644
+index 01348c27ff..1c72cf2a7f 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -128,6 +128,70 @@ HANDSHAKE_TIMEOUT_MINS = 5
+@@ -129,6 +129,70 @@ HANDSHAKE_TIMEOUT_MINS = 5
  _R = TypeVar("_R")  # Return type for collective_rpc
  
  
@@ -4244,7 +3765,7 @@ index 56cfeddefc..bfe460a0a9 100644
  class EngineCore:
      """Inner loop of vLLM's Engine."""
  
-@@ -1404,6 +1468,24 @@ class EngineCoreProc(EngineCore):
+@@ -1448,6 +1512,24 @@ class EngineCoreProc(EngineCore):
                  internal_dp_balancing,
              )
  
@@ -4269,7 +3790,7 @@ index 56cfeddefc..bfe460a0a9 100644
              # Initialize fault tolerance settings.
              self.enable_fault_tolerance = (
                  vllm_config.parallel_config.enable_fault_tolerance
-@@ -1877,6 +1959,8 @@ class EngineCoreProc(EngineCore):
+@@ -1936,6 +2018,8 @@ class EngineCoreProc(EngineCore):
              self.output_queue.put_nowait(output)
          # Post-step hook.
          self.post_step(model_executed)
@@ -4519,86 +4040,6 @@ index 079fffb171..911ec62d04 100644
      available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
      utilization = vllm_config.cache_config.gpu_memory_utilization
      # Explicit values just under 1.0 are mostly habits from estimate-based
-diff --git a/vllm/v1/worker/gpu/spec_decode/speculator_config.py b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
-index e185f56302..600e84a10e 100644
---- a/vllm/v1/worker/gpu/spec_decode/speculator_config.py
-+++ b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
-@@ -372,6 +372,16 @@ _CONFIG_BY_METHOD: dict[str, str] = {
- # Combined checkpoints need a model-specific transform before the draft's
- # architecture can be inspected. Keys use the target's text model type.
- _CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
-+    "dflash": {
-+        # Inkling 2 Small's text config keeps the class's model type; Mini's
-+        # checkpoint names its own.
-+        "inkling2_model": (
-+            "vllm.models.inkling2.speculator_config.Inkling2DFlash2SpeculatorConfig"
-+        ),
-+        "inkling2_loop_text": (
-+            "vllm.models.inkling2.speculator_config.Inkling2DFlash2SpeculatorConfig"
-+        ),
-+    },
-     "dfly": {
-         "hy_v4": "vllm.models.hy_v4.dfly_config.HYV4DFlySpeculatorConfig",
-         "hy_v4_flash": (
-@@ -442,25 +452,29 @@ def get_method_config_class(spec_config: "SpeculativeConfig") -> type[Speculator
-     if method not in _CONFIG_BY_METHOD:
-         raise ValueError(f"Unsupported speculative method: '{method}'")
-     config_cls = resolve_obj_by_qualname(_CONFIG_BY_METHOD[method])
--    target_configs = _CONFIG_BY_TARGET_MODEL_TYPE.get(method)
--    if target_configs is None:
-+    target_config_cls = _get_target_config_class(spec_config, method)
-+    if target_config_cls is None:
-         return config_cls
-+    if not (
-+        isinstance(target_config_cls, type)
-+        and issubclass(target_config_cls, SpeculatorConfig)
-+        and issubclass(target_config_cls, config_cls)
-+        and target_config_cls.base_method == method
-+    ):
-+        raise TypeError(
-+            f"Target config {target_config_cls!r} must specialize method {method!r}"
-+        )
-+    return target_config_cls
-+
-+
-+def _get_target_config_class(spec_config: "SpeculativeConfig", method: str) -> Any:
-+    """The target family's config for `method`, if it has one."""
-+    target_configs = _CONFIG_BY_TARGET_MODEL_TYPE.get(method)
-     target = spec_config.target_model_config
--    if target is not None:
--        model_type = target.hf_text_config.model_type
--        if qualname := target_configs.get(model_type):
--            target_config_cls = resolve_obj_by_qualname(qualname)
--            if not (
--                isinstance(target_config_cls, type)
--                and issubclass(target_config_cls, SpeculatorConfig)
--                and issubclass(target_config_cls, config_cls)
--                and target_config_cls.base_method == method
--            ):
--                raise TypeError(
--                    f"Target config {qualname!r} must specialize method {method!r}"
--                )
--            return target_config_cls
--    return config_cls
-+    if target_configs is None or target is None:
-+        return None
-+    qualname = target_configs.get(target.hf_text_config.model_type)
-+    return None if qualname is None else resolve_obj_by_qualname(qualname)
- 
- 
- def get_speculator_config_class(
-@@ -518,6 +532,11 @@ def _resolve_checkpoint_config_class(
- 
-     if declared_cls is not None:
-         assert issubclass(declared_cls, DraftModelSpeculatorConfig)
-+        # Detected from the draft: the target family may specialize it.
-+        assert declared_cls.base_method is not None
-+        target_cls = _get_target_config_class(spec_config, declared_cls.base_method)
-+        if isinstance(target_cls, type) and issubclass(target_cls, declared_cls):
-+            return target_cls
-         return declared_cls
-     for method in _CHECKPOINT_DETECTION_ORDER:
-         config_cls = resolve_obj_by_qualname(_CONFIG_BY_METHOD[method])
 -- 
 2.56.1
 

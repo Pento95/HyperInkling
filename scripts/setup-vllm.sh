@@ -1,6 +1,6 @@
 #!/bin/bash
 # Recreate ./vllm: vllm-project/vllm at the commit in patches/BASE (the head of PR
-# #69165, Inkling 2 on SM80/86/89), plus HyperInkling's sm86
+# #71067, Inkling 2 DFlash2 drafts, on main), plus HyperInkling's sm86
 # port (patches/vllm-hyperinkling-sm86.patch) as one commit on branch
 # hyperinkling/sm86. Then build with scripts/build-vllm.sh.
 set -euo pipefail
@@ -12,9 +12,9 @@ fi
 cd vllm
 # By SHA first (GitHub serves any commit it still has); the PR ref only if that
 # fails. A force-pushed PR no longer has BASE: then move BASE and rebase the patch.
-git fetch --filter=blob:none origin "$base" || git fetch origin pull/69165/head
+git fetch --filter=blob:none origin "$base" || git fetch origin pull/71067/head
 git cat-file -e "$base^{commit}" 2>/dev/null \
-	|| { echo "BASE $base is gone from PR #69165: rebase the patch" >&2; exit 1; }
+	|| { echo "BASE $base is gone from PR #71067: rebase the patch" >&2; exit 1; }
 git checkout -B hyperinkling/sm86 "$base"
 git am --3way --keep-non-patch ../patches/vllm-hyperinkling-sm86.patch
 git log --oneline -2

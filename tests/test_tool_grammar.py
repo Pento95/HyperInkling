@@ -76,6 +76,8 @@ def test_grammar(tokenizer, accepts, monkeypatch, strict):
     for bad in (MISPLACED, GOOD[:-1], GOOD + "}"):
         assert not accepts(req, OUTPUT % bad)
     assert accepts(req, OUTPUT % GOOD.replace('"qty":1', '"qty":"x"')) is not strict
+    # A tool the request does not offer (issue #4).
+    assert not accepts(req, OUTPUT % '{"name":"bash","args":{"command":"ls"}}')
 
 
 THINK = "<|message_model|><|content_thinking|>why<|end_message|>"

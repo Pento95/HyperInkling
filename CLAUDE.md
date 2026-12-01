@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A port of Inkling 2 Mini (upstream vLLM runs it on Hopper/Blackwell; Ampere is PR #69165, open) to
+A port of Inkling 2 Mini (upstream vLLM runs it on Ampere since #69165, but its checkpoint does not fit 24 GiB) to
 one RTX 3090 Ti (sm86, 24 GiB), plus a requantized checkpoint that fits. Three parts: a pinned
 vLLM with one patch, a model-preparation pipeline (`prepare/`), and a server with measured
 defaults (`start.sh`). README.md has the numbers, NOTES.md the reasons behind every choice and
@@ -30,17 +30,18 @@ git format-patch -1 --stdout > ../patches/vllm-hyperinkling-sm86.patch
 The commit message is the authoritative list of what the port changes; keep it current.
 
 Key mechanisms of the port (spread across several files):
-- `patches/BASE` is the head of vLLM PR #69165 (Inkling 2 on SM80/86/89: PDL/TMA gating,
-  software e4m3 `ops/e4m3.py`, Triton conv/mix fallback, FA2 vision). On top, sm8x takes
-  the SM12x (consumer Blackwell) Triton path (`use_sm12x_path`).
+- `patches/BASE` is the head of vLLM PR #71067 (Inkling 2 DFlash2 drafts) on main, which runs
+  Inkling 2 on SM80/86/89 (#69165) with a software FP8 KV (#70581). On top, sm8x takes
+  the SM12x (consumer Blackwell) Triton path (`use_sm12x_path`, PDL compiled out: `ops/pdl.py`).
 - Routed experts: INT4 g128 asymmetric in AWQ layout (quant format `int4_awq`), GPTQ-calibrated,
   run by Marlin MoE (`ops/moe_marlin.py`).
 - Attention, LM head and token embeddings are converted to INT8 **at load time**
   (`ops/linear_w8.py`, `model.py`), toggled by `HYPERINKLING_{ATTN,HEAD,EMBED}_W8` and
   `HYPERINKLING_EMBED_UVA` (embeddings in pinned host RAM).
-- FP8 E4M3 KV cache emulated in software (`ops/e4m3.py`; decode `e4m3_f16_scaled`): bytes
-  shifted into fp16 are value·2⁻⁸, so MMAs run in fp16 and the 2⁸ goes into the softmax
-  scale / output.
+- FP8 E4M3 KV cache in software on sm8x: upstream's encoder and prefill tiling (#70581); the
+  decode is ours (`_load_fp8_kv`, `ops/attention_sm90.py`): one byte per element into fp16
+  as value·2⁻⁸, fp16 MMAs, the 2⁸ in the softmax scale / output (faster than upstream's
+  pair decode with bf16 MMAs at several requests).
 - sconv conv-state cache: only each step's tail has real blocks (`SconvStateManager` in
   `inkling/nvidia/sconv_swa_attn.py`); the conv skips stores into the null block.
 - Loop controllers and sconv taps on Triton batched GEMVs (`ops/bgemv.py`).

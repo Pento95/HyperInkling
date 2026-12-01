@@ -1,12 +1,14 @@
-"""Software E4M3 of `ops/e4m3.py` (the SM8x KV store and load) against PyTorch's
-float8_e4m3fn conversion on the CPU, bit for bit.
+"""SM8x E4M3 KV: upstream's software encoder (`_fp32_to_e4m3_sw`, the store) at every
+rounding midpoint and at saturation, and our decode (`_load_fp8_kv` on a uint8 cache, fp16 at
+value * 2^-8) of every code, against PyTorch's float8_e4m3fn, bit for bit.
 
     venv/bin/python -m pytest -q tests/test_e4m3.py
 """
 
 import torch
 
-from vllm.models.inkling2.nvidia.ops.e4m3 import cast_store, e4m3_f16_scaled
+from vllm.models.inkling2.nvidia.ops.attention_sm90 import _load_fp8_kv
+from vllm.models.inkling2.nvidia.ops.sconv import _fp32_to_e4m3_sw
 from vllm.triton_utils import tl, triton
 
 
@@ -14,8 +16,7 @@ from vllm.triton_utils import tl, triton
 def _encode(X, Codes, N, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < N
-    x = tl.load(X + offs, mask=mask, other=0.0)
-    tl.store(Codes + offs, cast_store(x, tl.uint8), mask=mask)
+    tl.store(Codes + offs, _fp32_to_e4m3_sw(tl.load(X + offs, mask=mask, other=0.0)), mask=mask)
 
 
 def _codes(x: torch.Tensor) -> torch.Tensor:
@@ -55,16 +56,15 @@ def test_encode_saturation():
 
 
 @triton.jit
-def _decode_f16_scaled(Codes, Out, N, BLOCK: tl.constexpr):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < N
-    v = e4m3_f16_scaled(tl.load(Codes + offs, mask=mask, other=0))
-    tl.store(Out + offs, v.to(tl.float32) * 256.0, mask=mask)
+def _decode(Codes, Out, D: tl.constexpr):
+    rows = tl.arange(0, 2)
+    v = _load_fp8_kv(Codes, rows * D, rows < 2, tl.float16, D)
+    tl.store(Out + rows[:, None] * D + tl.arange(0, D)[None, :], v.to(tl.float32) * 256.0)
 
 
-def test_decode_f16_scaled_all_codes():
+def test_decode_every_code():
     codes = torch.arange(256, dtype=torch.int32, device="cuda").to(torch.uint8)
-    codes = codes[(codes & 0x7F) != 0x7F]  # NaN codes are never stored
-    out = torch.empty(codes.shape, dtype=torch.float32, device="cuda")
-    _decode_f16_scaled[(1,)](codes, out, codes.numel(), BLOCK=256)
+    codes[(codes & 0x7F) == 0x7F] = 0  # NaN codes are never stored
+    out = torch.empty(256, dtype=torch.float32, device="cuda")
+    _decode[(1,)](codes, out, D=128)
     assert torch.equal(out, codes.view(torch.float8_e4m3fn).float())
