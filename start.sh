@@ -213,8 +213,10 @@ echo "INT8: attention=$HYPERINKLING_ATTN_W8 head=$HYPERINKLING_HEAD_W8" \
 echo "Images: up to $IMAGES/request, ${IMAGE_MAX_W}x${IMAGE_MAX_H} profiled, larger ones scaled to $HYPERINKLING_IMAGE_MAX_CELLS cells, vision tower $([ "$HYPERINKLING_VISION_HOST" = 1 ] && echo 'in host RAM' || echo 'on the GPU')"
 echo "=================================================="
 
-# The native install's venv; the container has vllm on PATH.
-[ -f "$REPO/venv/bin/activate" ] && source "$REPO/venv/bin/activate"
+# The native install's venv (VENV: another one, e.g. a rebase beside production);
+# the container has vllm on PATH.
+VENV=${VENV:-$REPO/venv}
+[ -f "$VENV/bin/activate" ] && source "$VENV/bin/activate"
 # Requests at the shapes vLLM's warmup leaves out, once /health answers: their kernels
 # compile (first boot after an update) or load from the JIT cache before real traffic.
 WARMUP=${WARMUP:-1}

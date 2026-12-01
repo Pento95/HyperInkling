@@ -3,7 +3,7 @@
 # Usage: scripts/serve-try.sh <log name> [extra vllm serve args...]
 set -uo pipefail
 cd "$(dirname "$0")/.."
-source venv/bin/activate
+source "${VENV:-venv}/bin/activate"
 # nvcc 13.3 rejects gcc 16 (Fedora 44 default): FlashInfer's JIT builds use gcc-15.
 export CC=gcc-15 CXX=g++-15 NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-15"
 log=".local/$1.log"; shift
