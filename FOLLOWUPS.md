@@ -11,7 +11,7 @@ fetched with `hf download --include` only when chosen.
 | 4, speed and upstream | 58, 64, 22, 10, 7, 21 |
 | 5, tool calls | 61 |
 
-Released: `ghcr.io/pento95/hyperinkling:0.1.7` (compose default) and two HF checkpoints, the
+Released: `ghcr.io/pento95/hyperinkling:0.1.8` (compose default) and two HF checkpoints, the
 original (README = docs/MODEL_CARD.md) and the uncensored one (README =
 docs/MODEL_CARD_UNCENSORED.md): re-upload a card when it changes. A new image goes with a new
 tag (`scripts/build-image.sh` refuses a published one) and the compose default.
