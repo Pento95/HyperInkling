@@ -206,7 +206,7 @@ medians.
 | the original against itself | 0 | 0 | 100% |
 | experts INT4, round to nearest (older build) | 0.0039 | 0.133 | 91.2% |
 | experts INT4 GPTQ | 0.0030 | 0.117 | 92.5% |
-| **as served**: + INT8 attention, head, embeddings, FP8 KV | **0.0031** | 0.123 | 92.1% |
+| **as served**: + INT8 attention, head, embeddings, FP8 KV | **0.0031** | 0.125 | 92.1% |
 
 Speculative decoding does not
 change the output distribution.
@@ -282,7 +282,7 @@ round with a new seed; a second round of 166k tokens changed nothing measurable 
 | `prepare/` | INT4 packing, RTN and GPTQ converters, calibration corpus and capture |
 | `bench/` | speed (fixed contexts, per kind of text, long prompts, server-side metrics), memory matrix, KL eval, quality battery, profiles |
 | `tests/` | kernel and processor tests (`venv/bin/python -m pytest -q tests/`) |
-| `docs/` | measured tables |
+| `docs/` | the model cards, the memory matrix, investigations |
 
 ## Credits
 

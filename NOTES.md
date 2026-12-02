@@ -27,8 +27,8 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   chat template still reasons a little); the model reasons in English even for
   Italian prompts. Tool calls: `--tool-call-parser inkling`; reasoning:
   `--reasoning-parser inkling`.
-- Images: 40 px patches, 2x2 merge: tokens ~ (w/40)*(h/40). A4 at 147 ppi ~1.3k
-  tokens, at 300 ppi 5.5k.
+- Images: 20 px patches merged 2x2, one token per 40 px square: ceil(w/40) x ceil(h/40).
+  A4 at 147 ppi ~1.3k tokens, at 300 ppi 5,456.
 
 ## Why these choices
 
@@ -203,9 +203,11 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
 - **Images above the profiled size hang forever.** vLLM accepts an image only if it fits
   the encoder compute budget, max(prefill chunk, largest profiled image). Inkling
   profiled 2048 px squares (2704 tokens) and `--limit-mm-per-prompt` width/height can
-  only shrink that, so an A4 page at 300 ppi (5488 tokens) passed validation and then
+  only shrink that, so an A4 page at 300 ppi (5,456 tokens) passed validation and then
   waited with no error. Fixed in `processing.py` (the override can grow the profiled
   page up to 4096 px); `start.sh` sets `IMAGE_MAX_W`/`_H` and `--encoder-cache-size`.
+  Upstream: vllm#71169, which also cuts the profiled page to the largest grid within
+  `seq_len`; ours does not (our `MAX_LEN` is far above a page).
 - **`disable_any_whitespace` did nothing for Inkling**: its parser wraps JSON in a structural
   tag, where the xgrammar backend ignores the flag (vllm#68990; drop our part when it merges).
 - **Inkling tool calls have no grammar upstream** (`structural_tag_model = None`): `strict` and

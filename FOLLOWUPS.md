@@ -38,7 +38,7 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     (c) W8A8 INT8 for prefill: sm86's INT8 tensor cores run at twice the bf16 rate and
     prefill is compute-bound (vLLM has W8A8 int8 GEMMs for sm80; the MoE side needs a kernel).
     #69141 also fixes the DSpark draft quantization config and casts fp32 checkpoint tensors
-    to bf16: check both against our drafter loader at the rebase (32).
+    to bf16: check both against our drafter loader when it merges.
 
 ## Phase 3: context (best effort: no DSpark, vision off the GPU)
 
@@ -112,16 +112,16 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     container builds it).
 22. **Upstream PRs**, one at a time; vLLM's `AGENTS.md` wants a human who reviewed every line and ran the
     tests, the `pr-checklist` skill, its PR template, disclosure of AI use.
-    - Open: #71067 (DFlash2 drafts of Inkling 2: capture ids, soft cap; depends on #70442, embed_norm).
-    - Truncated tool arguments (misplaced brace): branch `inkling-misplaced-brace` on the owner's fork,
-      on hold: the client gets invalid JSON either way, so it only helps clients that repair it.
-      A repair (`}` -> `]` when unambiguous) would be worth a PR. Neighbours: #51141, #69347.
+    - Open: #71067 (DFlash2 drafts of Inkling 2: capture ids, soft cap; depends on #70442, embed_norm),
+      #71169 (Inkling 2's profiled image follows `--limit-mm-per-prompt`, for #68204).
+    - `--kv-cache-keep-free-bytes` (#68184, our `KEEP_FREE_GB`): branch `kv-cache-keep-free-bytes` on the
+      owner's fork, not opened yet (two others offered a PR on the issue).
+    - Dropped: keeping tool arguments after a misplaced brace (too specific; a repair can malform them).
     - Faster SM8x E4M3 decode (bytes into fp16, fp16 MMAs) against #70581's pair decode: -10 to -25%
       attention time at 6 requests, but end to end +7% only at 32k x 6 (within noise elsewhere): not
       enough for a PR as it stands.
     - Tool grammar: comment on #54120 (open, stalled; does not fit Inkling 2: the model writes its own
       `<|message_model|>`, reasoning comes first, calls carry the name before the marker).
-    - Images over the encoder budget that wait forever: #68203 / #68204 (open) cover it; a comment there, no PR of ours.
     - Candidates to agree on first (they come from HyperQwen): continuous usage while a parser
       buffers, `--api-key` on every path, the stall sentinel.
 64. **No speculation above a batch size** [NS]: DSpark only breaks even at 32 requests and loses 23% at
@@ -133,6 +133,7 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
 61. **Undeclared tools** (issue #4, NOTES): measured in 0.1.7-0.1.8, every grammar moves the failure
     (made-up arguments or loops to `max_tokens`); the name stays free unless a tool is strict. Worth
     revisiting only with a model that stops imagining tools.
+
 ## To consider
 
 59. **From [lulakien/inkling2-mini-3090-recipe](https://github.com/lulakien/inkling2-mini-3090-recipe)** [LU]
@@ -141,8 +142,9 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
       before that skip bias, masks and `-inf` handling: x1.13-1.15 on the kernel with FP8 KV, x1.25 with bf16 (500k cold -13%).
       It changes outputs at fp32 rounding level, and that kernel serves decode there;
     - `moe_align` as a parallel kernel (193 -> 42 us at 8,192 routes) and a two-pass `attn_res`, both
-      bit-identical: +3.4% prefill on one GPU together;
-      Already here or worse here: FP8 KV, sconv tail, INT8 at load, the draft length by batch size.
+      bit-identical: +3.4% prefill on one GPU together.
+
+    Already here or worse here: FP8 KV, sconv tail, INT8 at load, the draft length by batch size.
 56. **A server-side brake on reasoning loops** [NS]: vLLM has `repetition_detection` (per
     request) and `thinking_token_budget` (needs `--reasoning-config`). As wizard options, after
     checking them with DSpark and tool calls, if loops remain at temperature 1.0.

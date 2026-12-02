@@ -53,7 +53,7 @@ a small difference flips an expert dominate the mean.
 | the original against itself | 0 | 0 | 100% |
 | INT4 round-to-nearest experts (older build) | 0.0039 | 0.133 | 91.2% |
 | **INT4 GPTQ experts (this checkpoint)** | **0.0030** | **0.117** | **92.5%** |
-| + INT8 attention, head, embeddings, FP8 KV (HyperInkling's defaults) | 0.0031 | 0.123 | 92.1% |
+| + INT8 attention, head, embeddings, FP8 KV (HyperInkling's defaults) | 0.0031 | 0.125 | 92.1% |
 
 Task accuracy, the same server settings for both (`bench/quality_battery.py`, greedy, 200
 items each; about +-1 to +-3 points of noise):
@@ -120,7 +120,7 @@ The server is OpenAI-compatible (`/v1`, model `inkling-2-mini`), with tool calls
 Apache-2.0, as the base model. Model and DSpark drafter by Thinking Machines Lab; vLLM support
 from [#69028](https://github.com/vllm-project/vllm/pull/69028) and, on Ampere, Ar4ikov's
 [#69165](https://github.com/vllm-project/vllm/pull/69165) and
-[#70581](https://github.com/vllm-project/vllm/pull/70581) (FP8 KV); the DFlash2 drafter by incoai; the porting approach follows
+[#70581](https://github.com/vllm-project/vllm/pull/70581) (FP8 KV, johnsonshi and gau-nernst); the DFlash2 drafter by incoai; the porting approach follows
 [HyperQwen](https://github.com/syv-ai/HyperQwen). Ideas for the next steps from
 [#69141](https://github.com/vllm-project/vllm/pull/69141) and
 [inkling2-sm86-kernels](https://github.com/agent2x0r/inkling2-sm86-kernels).
