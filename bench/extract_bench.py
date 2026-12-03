@@ -7,7 +7,7 @@ Italian instruction; half ask for strict JSON (temperature 0.2), half for an Ita
 ~1.8k output tokens, most of the time in decode.
 
     venv/bin/python bench/quality_battery.py download     # the DocVQA pages, once
-    venv/bin/python bench/extract_bench.py [--port 8080] [--jobs 6] [--seconds 600]
+    venv/bin/python bench/extract_bench.py [--port 8080] [--jobs 6] [--seconds 600] [--save-cut DIR]
 
 Closed loop: `--jobs` requests in flight for `--seconds`, then the ones running finish.
 Prints client-side latency and bench/metrics_window.py's server-side view of the window.
@@ -90,14 +90,14 @@ def load_pages(n=300):
     return out
 
 
-def make_request(rng, pages, system, effort=None):
+def make_request(rng, pages, system, effort=None, kind="both"):
     k = rng.choices([1, 2, 3], weights=[40, 44, 16])[0]
     images = [{"type": "image_url", "image_url": {"url": u}} for u in rng.sample(pages, k)]
     body = {"model": "inkling-2-mini", "max_tokens": 8192, "stream": True,
             "stream_options": {"include_usage": True}}
     if effort:
         body["reasoning_effort"] = effort
-    if rng.random() < 0.5:
+    if kind == "json" or (kind == "both" and rng.random() < 0.5):
         text = ("Estrai i dati principali di queste pagine nel formato JSON richiesto. "
                 "Il riassunto in italiano, 3-5 frasi.")
         body["temperature"] = 0.2
@@ -117,6 +117,7 @@ def one(port, body):
                                  json.dumps(body).encode(), {"Content-Type": "application/json"})
     t0 = time.time()
     first, usage, finish = None, None, None
+    reasoning, content, raw, ids = [], [], [], []
     with urllib.request.urlopen(req, timeout=3600) as r:
         for line in r:
             if not line.startswith(b"data: {"):
@@ -127,11 +128,17 @@ def one(port, body):
             if d.get("choices"):
                 first = first or time.time()
                 finish = d["choices"][0].get("finish_reason") or finish
+                delta = d["choices"][0].get("delta") or {}
+                raw.append(delta)
+                ids += d["choices"][0].get("token_ids") or []
+                reasoning.append(delta.get("reasoning") or delta.get("reasoning_content") or "")
+                content.append(delta.get("content") or "")
     end = time.time()
     out = usage["completion_tokens"]
     return {"ttft": first - t0, "e2e": end - t0, "prompt": usage["prompt_tokens"], "out": out,
             "decode": (out - 1) / (end - first) if end > first else 0.0,
-            "cut": finish == "length"}
+            "cut": finish == "length", "reasoning": "".join(reasoning), "content": "".join(content), "raw": raw,
+            "ids": ids}
 
 
 def main():
@@ -140,9 +147,15 @@ def main():
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--seconds", type=float, default=600)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--kind", choices=("both", "json", "summary"), default="both",
+                    help="only strict-JSON or only summary requests (default: half each)")
+    ap.add_argument("--save-cut", metavar="DIR",
+                    help="write each reply cut at max_tokens (reasoning, answer, request kind) to DIR")
     ap.add_argument("--effort", default="low",
                     help="reasoning_effort (none, low, medium, high; omitted with an empty string)")
     args = ap.parse_args()
+    if args.save_cut:
+        Path(args.save_cut).mkdir(parents=True, exist_ok=True)
 
     pages, system = load_pages(), system_prompt()
     rng, lock, res = random.Random(args.seed), threading.Lock(), []
@@ -154,10 +167,24 @@ def main():
     def worker():
         while time.time() < stop:
             with lock:
-                body = make_request(rng, pages, system, args.effort)
+                body = make_request(rng, pages, system, args.effort, args.kind)
+                if args.save_cut:
+                    body["return_token_ids"] = True
             r = one(args.port, body)
             with lock:
                 res.append(r)
+                if r["cut"] and args.save_cut:
+                    kind = "json" if "response_format" in body else "summary"
+                    n_pages = len(body["messages"][1]["content"]) - 1
+                    out = Path(args.save_cut) / f"cut-{len(res):04d}.json"
+                    out.write_text(json.dumps({"kind": kind, "temperature": body["temperature"],
+                                               "pages": n_pages, "out_tokens": r["out"],
+                                               "chunks": len(r["raw"]),
+                                               "empty_chunks": sum(not any(v for v in x.values()) for x in r["raw"]),
+                                               "last_chunks": r["raw"][-40:],
+                                               "token_ids": r["ids"],
+                                               "reasoning": r["reasoning"], "content": r["content"]},
+                                              ensure_ascii=False, indent=1))
 
     ts = [threading.Thread(target=worker) for _ in range(args.jobs)]
     [t.start() for t in ts]

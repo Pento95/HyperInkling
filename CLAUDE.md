@@ -113,11 +113,13 @@ Benchmarks and quality (all need a running server):
 - `bench/evalscope_perf.sh <name> [port]`: 10 minutes of AA-LCR prompts (256-64k tokens) with
   `metrics_window.py` alongside. `bench/profile_spec.sh`: kernel time per step under nsys.
 - `bench/quality_battery.py download|run`: GSM8K, Hermes tool calls, DocVQA as strict JSON,
-  on public data (`bench/quality-data/`, not in git); compare two servers at the same settings.
+  on public data (`bench/quality-data/`, not in git); compare two servers at the same settings
+  (`--effort` sets reasoning_effort; output tokens per task are reported).
 - `bench/tool_json.py [port] [repeats]`: validity of nested, strict, forced and long streamed
   tool calls.
 - `bench/extract_bench.py`: document extraction on public data (shared Italian system
-  prompt, 1-3 DocVQA pages, JSON or summary), closed loop with `metrics_window.py` alongside.
+  prompt, 1-3 DocVQA pages, JSON or summary), closed loop with `metrics_window.py` alongside;
+  `--save-cut DIR` keeps the replies cut at max_tokens (reasoning loops) with their token ids.
 - `bench/greedy_ref.py save|compare`, `bench/copy_test.py`: output and acceptance checks.
 - `bench/prefix_hit.py [port]`: prefix hits of requests sharing only a system prompt, and warm
   answers against cold ones.

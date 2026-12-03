@@ -9,7 +9,7 @@
     venv/bin/python bench/quality_battery.py download             # ~0.4 GB into bench/quality-data
     venv/bin/python bench/quality_battery.py run [tasks] [--port 8080] [--n 200] [--jobs 6]
 
-Greedy (temperature 0) and reasoning at the template default, so two servers are
+Greedy (temperature 0) and reasoning at the template default (or --effort), so two servers are
 comparable; batching still moves a few answers (about +-1 point at n=200). Results are
 printed and saved to bench/quality-data/result-<label>.json.
 """
@@ -34,6 +34,8 @@ FILES = {
 # Hermes records whose prompt is in the calibration corpus (prepare/build_calib.py).
 HERMES_STEP, HERMES_SKIP = 9, {612, 837, 1008, 1035, 1053}
 MAX_TOKENS = 8192
+EFFORT = None  # reasoning_effort; None = the template default
+OUT_TOKENS = []  # completion tokens of every request of the current task
 
 
 def download():
@@ -48,11 +50,13 @@ def _post(port, body):
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/chat/completions",
         json.dumps({"model": "inkling-2-mini", "temperature": 0, "max_tokens": MAX_TOKENS,
-                    **body}).encode(),
+                    **({"reasoning_effort": EFFORT} if EFFORT else {}), **body}).encode(),
         {"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=3600) as r:
-        return json.load(r)["choices"][0]["message"]
+        reply = json.load(r)
+    OUT_TOKENS.append(reply["usage"]["completion_tokens"])
+    return reply["choices"][0]["message"]
 
 
 # --- gsm8k ---------------------------------------------------------------------------
@@ -196,8 +200,11 @@ TASKS = {"gsm8k": (gsm8k_items, gsm8k_one), "tools": (tools_items, tools_one),
 
 
 def run(args):
+    global EFFORT
+    EFFORT = args.effort
     report = {}
     for name in args.tasks:
+        OUT_TOKENS.clear()
         items_fn, one = TASKS[name]
         items = items_fn(args.n)
         with ThreadPoolExecutor(args.jobs) as ex:
@@ -205,13 +212,15 @@ def run(args):
         n = len(res)
         score = sum(float(r["ok"]) for r in res) / n
         stderr = math.sqrt(max(score * (1 - score), 1e-9) / n)
-        line = {"n": n, "score": round(score, 4), "stderr": round(stderr, 4)}
+        line = {"n": n, "score": round(score, 4), "stderr": round(stderr, 4),
+                "out_tokens": round(sum(OUT_TOKENS) / len(OUT_TOKENS))}
         for extra in ("names", "json"):
             if extra in res[0]:
                 line[extra] = round(sum(r[extra] for r in res) / n, 4)
         report[name] = line
         print(f"{name:7s} {score:.3f} +- {stderr:.3f} (n={n})"
-              + "".join(f"  {k} {line[k]:.3f}" for k in ("names", "json") if k in line),
+              + "".join(f"  {k} {line[k]:.3f}" for k in ("names", "json") if k in line)
+              + f"  output {line['out_tokens']} tokens",
               flush=True)
     out = DATA / f"result-{args.label}.json"
     out.write_text(json.dumps(report, indent=1))
@@ -228,6 +237,7 @@ def main():
     r.add_argument("--n", type=int, default=200)
     r.add_argument("--jobs", type=int, default=6)
     r.add_argument("--label", default="run")
+    r.add_argument("--effort", help="reasoning_effort (none, low, medium, high); default: the template's")
     args = ap.parse_args()
     if args.cmd == "download":
         download()

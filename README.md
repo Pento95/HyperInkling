@@ -30,12 +30,22 @@ docker compose up -d              # first start pulls the image (~26 GB) and the
 docker compose logs -f hyperinkling
 ```
 
-The first question picks the checkpoint: Inkling 2 Mini as released
-([Pentium95/Inkling-2-Mini-W4A16-g128-gptq](https://huggingface.co/Pentium95/Inkling-2-Mini-W4A16-g128-gptq)),
-or [OpenUncensored's abliterated version](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)
-quantized the same way
-([Pentium95/Inkling-2-Mini-Uncensored-W4A16-g128-gptq](https://huggingface.co/Pentium95/Inkling-2-Mini-Uncensored-W4A16-g128-gptq),
-KL median 0.0027 against its source as served). Compose downloads it at the first start.
+The first question picks the checkpoint (Compose downloads it at the first start), each
+quantized the same way:
+
+- Inkling 2 Mini as released:
+  [Pentium95/Inkling-2-Mini-W4A16-g128-gptq](https://huggingface.co/Pentium95/Inkling-2-Mini-W4A16-g128-gptq);
+- [OpenUncensored's abliteration](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored):
+  [Pentium95/Inkling-2-Mini-Uncensored-W4A16-g128-gptq](https://huggingface.co/Pentium95/Inkling-2-Mini-Uncensored-W4A16-g128-gptq);
+- [UkisAI's Swift](https://huggingface.co/ukisai/Swift-Inkling-2-Mini), post-trained for shorter
+  reasoning and answers (a third fewer tokens on document extraction at effort low):
+  [Pentium95/Swift-Inkling-2-Mini-W4A16-g128-gptq](https://huggingface.co/Pentium95/Swift-Inkling-2-Mini-W4A16-g128-gptq);
+- [nokeep's Unbound v3.1](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound), uncensored and
+  trained to answer in full with shorter reasoning (ahead of OpenUncensored's on tool calls and
+  DocVQA, a quarter fewer tokens):
+  [Pentium95/Inkling-2-Mini-Unbound-W4A16-g128-gptq](https://huggingface.co/Pentium95/Inkling-2-Mini-Unbound-W4A16-g128-gptq).
+
+Each model card has its KL against the source.
 
 The container restarts after a crash (three times), not when the machine boots:
 `RESTART=unless-stopped` in `.env` does that.
@@ -292,7 +302,8 @@ round with a new seed; a second round of 166k tokens changed nothing measurable 
 - [basalt](https://github.com/jesdga95/basalt) (MIT): its DSpark draft policy (verify window
   by expected tokens per millisecond) and its handling of oversized images informed ours.
 - vLLM's Inkling 2 support ([#69028](https://github.com/vllm-project/vllm/pull/69028)),
-  Thinking Machines Lab for the model and its DSpark drafter, incoai for the DFlash2 drafter.
+  Thinking Machines Lab for the model and its DSpark drafter, incoai for the DFlash2 drafter;
+  OpenUncensored, UkisAI (Swift) and nokeep (Unbound) for the checkpoints we requantize.
 - drrck82: the status page (#1), `.env.example` fixes (#6), field and bug reports (#3-#5).
 - Ar4ikov's vLLM PR [#69165](https://github.com/vllm-project/vllm/pull/69165) (Inkling 2 on
   SM80/86/89), and [#70581](https://github.com/vllm-project/vllm/pull/70581) (johnsonshi,

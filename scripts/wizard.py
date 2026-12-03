@@ -47,6 +47,10 @@ CHECKPOINTS = {
     "original": ("Pentium95/Inkling-2-Mini-W4A16-g128-gptq", "Inkling-2-Mini-W4A16-g128-gptq"),
     "uncensored": ("Pentium95/Inkling-2-Mini-Uncensored-W4A16-g128-gptq",
                    "Inkling-2-Mini-Uncensored-W4A16-g128-gptq"),
+    "swift": ("Pentium95/Swift-Inkling-2-Mini-W4A16-g128-gptq",
+              "Swift-Inkling-2-Mini-W4A16-g128-gptq"),
+    "unbound": ("Pentium95/Inkling-2-Mini-Unbound-W4A16-g128-gptq",
+                "Inkling-2-Mini-Unbound-W4A16-g128-gptq"),
 }
 
 
@@ -171,7 +175,12 @@ def main():
     print("   a) Inkling 2 Mini as released by Thinking Machines")
     print("   b) Inkling 2 Mini Uncensored (OpenUncensored's abliteration: refusals removed, only")
     print("      the attention output projections edited), quantized the same way")
-    checkpoint = "uncensored" if ask("   choice", "ab", "a") == "b" else "original"
+    print("   c) Swift Inkling 2 Mini (UkisAI's post-training: about half the reasoning tokens),")
+    print("      quantized the same way")
+    print("   d) Inkling 2 Mini Unbound v3.1 (nokeep: uncensored and trained to answer in full, with")
+    print("      shorter reasoning), quantized the same way")
+    checkpoint = {"a": "original", "b": "uncensored", "c": "swift",
+                  "d": "unbound"}[ask("   choice", "abcd", "a")]
 
     seqs = ask("\n1) How many requests should run at the same time? (1-64)", default=8,
                cast=int, check=lambda v: 1 <= v <= 64 or print("  1 to 64"))

@@ -11,9 +11,9 @@ fetched with `hf download --include` only when chosen.
 | 4, speed and upstream | 58, 64, 22, 10, 7, 21 |
 | 5, tool calls | 61 |
 
-Released: `ghcr.io/pento95/hyperinkling:0.1.8` (compose default) and two HF checkpoints, the
-original (README = docs/MODEL_CARD.md) and the uncensored one (README =
-docs/MODEL_CARD_UNCENSORED.md): re-upload a card when it changes. A new image goes with a new
+Released: `ghcr.io/pento95/hyperinkling:0.1.8` (compose default) and four HF checkpoints, the
+original (README = docs/MODEL_CARD.md), OpenUncensored's (docs/MODEL_CARD_UNCENSORED.md), Swift
+(docs/MODEL_CARD_SWIFT.md) and Unbound (docs/MODEL_CARD_UNBOUND.md): re-upload a card when it changes. A new image goes with a new
 tag (`scripts/build-image.sh` refuses a published one) and the compose default.
 
 Where each idea comes from: **[HQ]** HyperQwen (github.com/syv-ai/HyperQwen, `patches/`, docs),
@@ -147,10 +147,21 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     Already here or worse here: FP8 KV, sconv tail, INT8 at load, the draft length by batch size.
 56. **A server-side brake on reasoning loops** [NS]: vLLM has `repetition_detection` (per
     request) and `thinking_token_budget` (needs `--reasoning-config`). As wizard options, after
-    checking them with DSpark and tool calls, if loops remain at temperature 1.0.
+    checking them with DSpark and tool calls. Loops happen at low temperature too:
+    `bench/extract_bench.py --kind json --save-cut DIR` (effort low, 0.2) cuts 0.6% of replies at
+    8,192 tokens on the original INT4 and 0.5% on Unbound, all in the reasoning; most copy a DocVQA
+    page's dot leaders ("Surveillance ........") without end. Not checked on the bf16 source.
 57. **Public cases for `bench/loop_eval.py`** [NS]: loops were measured on one private
     session, too few cases to publish rates; synthetic agent transcripts (8k-100k tokens) would
-    make them repeatable.
+    make them repeatable. The dot-leader pages of 56 are a public single-turn case.
+65. **DFly2 drafter** ([shisuiki/Inkling-2-Mini-DFly2](https://huggingface.co/shisuiki/Inkling-2-Mini-DFly2)):
+    a 3-layer block drafter (320M params) with no KV or conv state of its own: it reads the target's KV of
+    layers 20, 22, 23. Draft memory goes back to context: SPEC=dflash2 serves 349k tokens, `off` 431k (how
+    much of the gap is DFlash2's draft KV is not measured). Claims 3.65 accepted per step against DSpark's
+    3.05 (temperature 0); never compared with DFlash2. No vLLM support: the `dfly` method exists for HY4
+    (GLM-5.3 #70843 and DeepSeek-V4.1 #70137 open on it), nothing for `inkling2_dfly2_kv`. It runs only in
+    shisuiki/honeycomb (GPL-3.0, V100), so a port starts from the repo's `reference_model.py` (license
+    "other": ask the author first). First step: its acceptance against DFlash2 on `bench/spec_bench.py` prompts.
 
 ## Tried and dropped
 
