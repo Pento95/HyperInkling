@@ -20,7 +20,7 @@ from vllm.models.inkling2.nvidia.ops.linear_w8 import (
 )
 
 CKPT = os.path.join(
-    os.path.dirname(__file__), "..", "models", "Inkling-2-Mini",
+    os.path.dirname(__file__), "..", "models", os.environ.get("SOURCE_MODEL", "Inkling-2-Mini"),
     "model-00001-of-00001.safetensors",
 )
 

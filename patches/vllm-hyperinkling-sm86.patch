@@ -1,4 +1,4 @@
-From fafbe494306c11d30f3032880f1ac7d414be5c84 Mon Sep 17 00:00:00 2001
+From 2c408aebc8c1f8c14fcd5fd17f730fc6b0a2be8a Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 15:04:49 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -19,11 +19,6 @@ Inkling 2 DFlash2 drafts):
   one byte per element into fp16 holding value * 2^-8, fp16 MMAs (no pair
   interleave, no bf16 cast: -10 to -25% decode attention time at 6 requests);
   a uint8 cache (the drafts') takes the same path.
-- sconv conv-state cache backs only each step's tail (SconvStateManager,
-  after DFlashSlidingWindowManager): the window, the drafts in flight and
-  one hit alignment; the rest of a prefill chunk is null and the conv skips
-  stores into the null block; the window below the request's
-  shared-prefix junction is backed too (note_shared_prefix).
 - Marlin MoE rows in ascending order per expert (order_rows,
   HYPERINKLING_MOE_ORDER, default on): moe_align_block_size leaves them in
   atomic order, and a row's result depends on its Marlin block.
@@ -60,7 +55,7 @@ Inkling 2 DFlash2 drafts):
   lookup too (its point masses claimed in DFlash2's sparse draft-logits cache).
 - The INT8 LM head computes the real vocabulary's rows only.
 - Online verify length for dynamic speculative decoding
-  (v1/spec_decode/dynamic/adaptive_k.py, HYPERINKLING_SPEC_ADAPTIVE): the
+  (v1/core/sched/adaptive_k.py, HYPERINKLING_SPEC_ADAPTIVE): the
   length with the most expected tokens per ms, from decayed per-position
   acceptance and measured decode step times; decode graphs for every
   candidate length. A step that verified no draft leaves the acceptance as it
@@ -91,18 +86,17 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  tests/models/inkling2/test_attention.py       |   5 +-
  tests/v1/worker/test_extensible_kv_cache.py   |  16 +
- vllm/config/vllm.py                           |   4 +
+ vllm/config/vllm.py                           |   5 +
  vllm/entrypoints/common/cli_args.py           |   7 +-
  .../openai/chat_completion/serving.py         |   1 +
  .../serve/middleware/authenticate.py          |  34 ++-
  vllm/envs.py                                  |   6 +
  vllm/model_executor/models/qwen3_dflash.py    |   5 +
- vllm/models/inkling/nvidia/sconv_swa_attn.py  | 141 ++++++++-
  vllm/models/inkling2/nvidia/attention.py      |  42 ++-
  vllm/models/inkling2/nvidia/dspark.py         | 224 ++++++++++++--
  vllm/models/inkling2/nvidia/loop.py           |  12 +
  vllm/models/inkling2/nvidia/model.py          |  96 +++++-
- vllm/models/inkling2/nvidia/moe.py            | 107 ++++++-
+ vllm/models/inkling2/nvidia/moe.py            | 104 ++++++-
  vllm/models/inkling2/nvidia/ops/__init__.py   |  18 ++
  vllm/models/inkling2/nvidia/ops/attention.py  |   8 +-
  .../inkling2/nvidia/ops/attention_sm90.py     |  55 ++--
@@ -116,34 +110,31 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/nvidia/ops/moe_marlin.py | 272 +++++++++++++++++
  vllm/models/inkling2/nvidia/ops/moe_sm120.py  |   6 +-
  vllm/models/inkling2/nvidia/ops/pdl.py        |  22 ++
- vllm/models/inkling2/nvidia/ops/sconv.py      |   3 +-
  vllm/models/inkling2/processing.py            |  50 ++-
  vllm/models/inkling2/quant_config.py          |  14 +-
- vllm/models/inkling2/speculator.py            | 137 ++++++++-
+ vllm/models/inkling2/speculator.py            | 140 ++++++++-
  vllm/models/inkling2/speculator_config.py     |  17 +-
- vllm/parser/inkling.py                        | 196 ++++++++++--
+ vllm/parser/inkling.py                        | 191 +++++++++++-
  vllm/parser/utils.py                          |  12 +-
- vllm/v1/core/kv_cache_manager.py              |   3 +
- vllm/v1/core/sched/scheduler.py               |  38 ++-
- vllm/v1/core/single_type_kv_cache_manager.py  |   4 +
+ vllm/v1/core/sched/adaptive_k.py              | 133 ++++++++
+ vllm/v1/core/sched/scheduler.py               |  33 +-
  vllm/v1/engine/core.py                        |  84 ++++++
- vllm/v1/spec_decode/dynamic/adaptive_k.py     | 133 ++++++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 ++-
  vllm/v1/worker/extensible_kv_cache.py         |  11 +
- 41 files changed, 2518 insertions(+), 167 deletions(-)
+ 37 files changed, 2370 insertions(+), 155 deletions(-)
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w8.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/lookup.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/moe_marlin.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/pdl.py
- create mode 100644 vllm/v1/spec_decode/dynamic/adaptive_k.py
+ create mode 100644 vllm/v1/core/sched/adaptive_k.py
 
 diff --git a/tests/models/inkling2/test_attention.py b/tests/models/inkling2/test_attention.py
-index 8d6a239244..1fe45a89f4 100644
+index fb00ab50dc..2427557fae 100644
 --- a/tests/models/inkling2/test_attention.py
 +++ b/tests/models/inkling2/test_attention.py
-@@ -167,8 +167,11 @@ def test_portable_attention_dequantizes_kv_before_mma(
+@@ -186,8 +186,11 @@ def test_portable_attention_dequantizes_kv_before_mma(
  
      actual = run(kv)
      expected = run(kv.bfloat16())
@@ -155,12 +146,12 @@ index 8d6a239244..1fe45a89f4 100644
 +        torch.testing.assert_close(observed, reference, atol=tol, rtol=tol)
  
  
- @requires_sm90
+ @requires_rel_attention
 diff --git a/tests/v1/worker/test_extensible_kv_cache.py b/tests/v1/worker/test_extensible_kv_cache.py
-index dc257df0bc..a574c68cb3 100644
+index a927fb30e6..8b44801e0f 100644
 --- a/tests/v1/worker/test_extensible_kv_cache.py
 +++ b/tests/v1/worker/test_extensible_kv_cache.py
-@@ -237,6 +237,22 @@ def test_measure_kv_cache_bytes():
+@@ -241,6 +241,22 @@ def test_measure_kv_cache_bytes():
          )
          == gib // 2
      )
@@ -184,16 +175,15 @@ index dc257df0bc..a574c68cb3 100644
      assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
  
 diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
-index a976f8421e..98d411628f 100644
+index ecd82ba599..db90fc2aa1 100644
 --- a/vllm/config/vllm.py
 +++ b/vllm/config/vllm.py
-@@ -798,8 +798,12 @@ class VllmConfig:
+@@ -851,6 +851,11 @@ class VllmConfig:
              or num_new_sampled_tokens <= 0
          ):
              return {decode_query_len: max_num_seqs}
-+        from vllm.v1.spec_decode.dynamic.adaptive_k import adaptive_candidates
-         from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
- 
++        from vllm.v1.core.sched.adaptive_k import adaptive_candidates
++
 +        if cands := adaptive_candidates():
 +            # HyperInkling adaptive_k: any candidate length at any batch size.
 +            return {k + num_new_sampled_tokens: max_num_seqs for k in cands}
@@ -201,10 +191,10 @@ index a976f8421e..98d411628f 100644
              speculative_config.num_speculative_tokens_per_batch_size,
              vllm_max_batch_size=max_num_seqs,
 diff --git a/vllm/entrypoints/common/cli_args.py b/vllm/entrypoints/common/cli_args.py
-index 8c221e579f..9381a75751 100644
+index 0d24d9b9f0..4d1458317e 100644
 --- a/vllm/entrypoints/common/cli_args.py
 +++ b/vllm/entrypoints/common/cli_args.py
-@@ -351,11 +351,8 @@ class FrontendArgs(BaseFrontendArgs):
+@@ -366,11 +366,8 @@ class FrontendArgs(BaseFrontendArgs):
      """If provided, the server will require one of these keys to be presented in
      the header.
  
@@ -219,10 +209,10 @@ index 8c221e579f..9381a75751 100644
      for what it does and does not protect."""
      ssl_keyfile: str | None = None
 diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
-index ddf60d4c85..ea29872fbf 100644
+index 5142090577..79a5496c90 100644
 --- a/vllm/entrypoints/openai/chat_completion/serving.py
 +++ b/vllm/entrypoints/openai/chat_completion/serving.py
-@@ -771,6 +771,7 @@ class OpenAIServingChat(GenerateBaseServing):
+@@ -715,6 +715,7 @@ class OpenAIServingChat(GenerateBaseServing):
                              output.finish_reason is None
                              and logprobs is None
                              and (not request.return_token_ids or hide_stream_metadata)
@@ -294,18 +284,18 @@ index e105a731f0..7021badc4b 100644
              return response(scope, receive, send)
          return self.app(scope, receive, send)
 diff --git a/vllm/envs.py b/vllm/envs.py
-index b5a83e53bf..cf949cc84e 100644
+index 33ada82f16..5c12f10b75 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -25,6 +25,7 @@ if TYPE_CHECKING:
-     VLLM_ENGINE_READY_TIMEOUT_S: int = 600
+@@ -26,6 +26,7 @@ if TYPE_CHECKING:
      VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: float = 30.0
+     VLLM_POOLING_PREPROCESSING_TIMEOUT_S: float = 0.0
      VLLM_CHAT_TEMPLATE_FUEL: int = 500000
 +    VLLM_ENGINE_STALL_SENTINEL_S: float = 0.0
      VLLM_API_KEY: str | None = None
      VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
      S3_ACCESS_KEY_ID: str | None = None
-@@ -824,6 +825,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -846,6 +847,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "LOCAL_RANK": lambda: int(os.environ.get("LOCAL_RANK", "0")),
      # used to control the visible devices in the distributed setting
      "CUDA_VISIBLE_DEVICES": lambda: os.environ.get("CUDA_VISIBLE_DEVICES", None),
@@ -315,13 +305,13 @@ index b5a83e53bf..cf949cc84e 100644
 +        os.environ.get("VLLM_ENGINE_STALL_SENTINEL_S", "0")
 +    ),
      # Timeout in seconds for waiting for engine cores to become ready
-     # during startup. Default is 600 seconds (10 minutes).
-     "VLLM_ENGINE_READY_TIMEOUT_S": lambda: int(
+     # during startup. When unset, engine startup has no deadline, and the
+     # other waits that read it use 600 seconds.
 diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
-index ac6e386f28..600db54eda 100644
+index f3e9e93946..dfbbf0e0c2 100644
 --- a/vllm/model_executor/models/qwen3_dflash.py
 +++ b/vllm/model_executor/models/qwen3_dflash.py
-@@ -489,6 +489,9 @@ class DFlashQwen3Model(nn.Module):
+@@ -648,6 +648,9 @@ class DFlashQwen3Model(nn.Module):
              self.config.hidden_size,
              prefix=maybe_prefix(prefix, "embed_tokens"),
          )
@@ -331,195 +321,17 @@ index ac6e386f28..600db54eda 100644
  
          # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
          # checkpoints will have the mask embedding in the vocabulary embedding table
-@@ -544,6 +547,8 @@ class DFlashQwen3Model(nn.Module):
- 
+@@ -700,6 +703,8 @@ class DFlashQwen3Model(nn.Module):
      def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-         embeds = self.embed_tokens(input_ids)
+         # A shared target embedding may be wider (Ergo embeds in fp32).
+         embeds = self.embed_tokens(input_ids).to(self.mask_embedding.dtype)
 +        if self.embed_norm is not None:
 +            embeds = self.embed_norm(embeds)
          if self.has_separate_mask_embedding and self.mask_token_id is not None:
              # Replace masked slots with the dedicated mask embedding.
              is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
-diff --git a/vllm/models/inkling/nvidia/sconv_swa_attn.py b/vllm/models/inkling/nvidia/sconv_swa_attn.py
-index 47285b1129..e1b0d455b9 100644
---- a/vllm/models/inkling/nvidia/sconv_swa_attn.py
-+++ b/vllm/models/inkling/nvidia/sconv_swa_attn.py
-@@ -16,6 +16,7 @@ is padded up to the uniform attention page by `unify_kv_cache_spec_page_size`.
- 
- from __future__ import annotations
- 
-+from collections.abc import Sequence
- from dataclasses import dataclass
- from typing import ClassVar
- 
-@@ -25,6 +26,7 @@ from torch import nn
- from vllm.config import VllmConfig, get_current_vllm_config
- from vllm.distributed import get_tensor_model_parallel_world_size
- from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-+from vllm.utils.math_utils import cdiv
- from vllm.v1.attention.backend import (
-     AttentionBackend,
-     AttentionCGSupport,
-@@ -32,8 +34,18 @@ from vllm.v1.attention.backend import (
-     AttentionMetadataBuilder,
-     CommonAttentionMetadata,
- )
--from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
--from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
-+from vllm.v1.core.kv_cache_utils import KVCacheBlock
-+from vllm.v1.core.single_type_kv_cache_manager import (
-+    DFlashSlidingWindowManager,
-+    SlidingWindowManager,
-+)
-+from vllm.v1.kv_cache_interface import (
-+    AttentionSpec,
-+    KVCacheGroup,
-+    KVCacheLayerConfig,
-+    ManagerConfig,
-+)
-+from vllm.v1.request import Request
- 
- from .ops.sconv import sconv_seq_metadata
- 
-@@ -41,6 +53,122 @@ from .ops.sconv import sconv_seq_metadata
- _K, _V, _ATTN, _MLP = 0, 1, 2, 3
- 
- 
-+class SconvStateManager(DFlashSlidingWindowManager):
-+    """Conv-state cache that backs only each step's tail.
-+
-+    The conv reads cached taps only for the first `W - 1` tokens of a step
-+    (later taps come from the step's own inputs), so a step needs real blocks
-+    just for its last tokens: the window, the drafts in flight that may be
-+    rejected, and one hit alignment so that a prefix hit at the aligned
-+    position below the step's end finds its window. The rest of a prefill
-+    chunk is null, except the window below the request's shared-prefix
-+    junction, where requests with the same prefix resume. Hits use the plain
-+    sliding-window rule (`h` needs the window before `h`): they land where a
-+    step ended or at a junction.
-+    """
-+
-+    @dataclass(frozen=True, slots=True)
-+    class Params(DFlashSlidingWindowManager.Params):
-+        hit_alignment_tokens: int = 0
-+
-+        @property
-+        def tail_tokens(self) -> int:
-+            return (
-+                self.sliding_window
-+                + self.num_speculative_tokens * self.max_in_flight_steps
-+                + self.hit_alignment_tokens
-+            )
-+
-+    find_longest_cache_hit = SlidingWindowManager.__dict__["find_longest_cache_hit"]
-+    reachable_block_mask = SlidingWindowManager.__dict__["reachable_block_mask"]
-+
-+    def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
-+        super().__init__(kv_cache_group, **kwargs)
-+        params = self.manager_config.params
-+        assert isinstance(params, SconvStateManager.Params)
-+        assert self.cache_hit_alignment_tokens <= params.hit_alignment_tokens, (
-+            "conv-state tails shorter than the prefix-hit alignment"
-+        )
-+        # req_id -> block range of the window below its shared-prefix junction.
-+        self._junction_blocks: dict[str, range] = {}
-+
-+    @classmethod
-+    def max_admission_blocks(
-+        cls,
-+        config: ManagerConfig,
-+        block_size: int,
-+        max_in_flight_tokens: int,
-+        max_model_len: int,
-+    ) -> int | None:
-+        # The tails, plus the junction's window.
-+        blocks = super().max_admission_blocks(
-+            config, block_size, max_in_flight_tokens, max_model_len
-+        )
-+        assert blocks is not None
-+        return blocks + cdiv(config.params.sliding_window - 1, block_size)
-+
-+    def note_shared_prefix(self, request: Request) -> None:
-+        # The junction, floored as `reachable_block_mask` floors it.
-+        align = self.cache_hit_alignment_tokens
-+        end = request.shared_prefix_boundary // align * align // self.block_size
-+        if self.enable_caching and end > 0:
-+            window = self.manager_config.params.sliding_window
-+            need = cdiv(window - 1, self.block_size)
-+            self._junction_blocks[request.request_id] = range(max(end - need, 0), end)
-+        else:
-+            self._junction_blocks.pop(request.request_id, None)
-+
-+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-+        self._junction_blocks.pop(request_id, None)
-+        return super().pop_blocks_for_free(request_id)
-+
-+    def _junction_in(self, request_id: str, start: int, stop: int) -> list[int]:
-+        blocks = self._junction_blocks.get(request_id, ())
-+        return [i for i in blocks if start <= i < stop]
-+
-+    def get_num_blocks_to_allocate(
-+        self,
-+        request_id: str,
-+        num_tokens: int,
-+        new_computed_blocks: Sequence[KVCacheBlock],
-+        total_computed_tokens: int,
-+        num_local_computed_tokens: int,
-+        num_tokens_main_model: int,
-+        apply_admission_cap: bool = False,
-+        prefill_end: int = 0,
-+    ) -> int:
-+        num_blocks = super().get_num_blocks_to_allocate(
-+            request_id,
-+            num_tokens,
-+            new_computed_blocks,
-+            total_computed_tokens,
-+            num_local_computed_tokens,
-+            num_tokens_main_model,
-+            apply_admission_cap,
-+            prefill_end,
-+        )
-+        # The junction blocks that the null run of this step would cover.
-+        start = len(self.req_to_blocks.get(request_id, ())) + len(new_computed_blocks)
-+        stop = self._num_unbacked_leading_blocks(num_tokens_main_model)
-+        return num_blocks + len(self._junction_in(request_id, start, stop))
-+
-+    def allocate_new_blocks(
-+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
-+    ) -> list[KVCacheBlock]:
-+        start = len(self.req_to_blocks[request_id])
-+        new = super().allocate_new_blocks(request_id, num_tokens, num_tokens_main_model)
-+        # `new` starts with this step's null run, at block `start`.
-+        stop = self._num_unbacked_leading_blocks(num_tokens_main_model)
-+        blocks = self.req_to_blocks[request_id]
-+        for i in self._junction_in(request_id, start, stop):
-+            assert blocks[i].is_null and new[i - start].is_null
-+            (block,) = self.block_pool.get_new_blocks(1)
-+            blocks[i] = new[i - start] = block
-+            if self._record_new_block_ids:
-+                self.new_block_ids.append(block.block_id)
-+        return new
-+
-+
- @dataclass
- class InklingSconvMetadata(AttentionMetadata):
-     block_table: torch.Tensor  # [num_reqs, max_blocks] physical blocks per req
-@@ -203,6 +331,11 @@ class InklingConvState(nn.Module, AttentionLayerBase):
-             head_size_v=0,  # all 4 streams packed into head_size
-             dtype=self._dtype,
-         )
--        return SlidingWindowManager.layer_config(
--            spec, sliding_window=self.sliding_window
-+        return SconvStateManager.layer_config(
-+            spec,
-+            sliding_window=self.sliding_window,
-+            num_speculative_tokens=vllm_config.num_speculative_tokens,
-+            max_in_flight_steps=vllm_config.max_concurrent_batches,
-+            num_lookahead_tokens=vllm_config.num_lookahead_tokens,
-+            hit_alignment_tokens=vllm_config.cache_config.block_size,
-         )
 diff --git a/vllm/models/inkling2/nvidia/attention.py b/vllm/models/inkling2/nvidia/attention.py
-index 9f2a2cb896..b0c33a0e0e 100644
+index 9864a7b4b5..ebf94bf5db 100644
 --- a/vllm/models/inkling2/nvidia/attention.py
 +++ b/vllm/models/inkling2/nvidia/attention.py
 @@ -3,6 +3,7 @@
@@ -531,7 +343,7 @@ index 9f2a2cb896..b0c33a0e0e 100644
  from functools import partial
  from typing import cast
 @@ -26,7 +27,6 @@ from vllm.model_executor.layers.linear import (
- from vllm.model_executor.utils import set_weight_attrs
+ from vllm.model_executor.utils import refill_derived, set_weight_attrs
  from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
  from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 -from vllm.platforms import current_platform
@@ -574,10 +386,10 @@ index 9f2a2cb896..b0c33a0e0e 100644
          forward_context = vllm_config.compilation_config.static_forward_context
          if prefix in forward_context:
              raise ValueError(f"Duplicate layer name: {prefix}")
-@@ -311,6 +311,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
- 
-     def process_weights_after_loading(self) -> None:
-         self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
+@@ -315,6 +315,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+             "rel_proj_shifted",
+             shift_rel_proj(self.rel_logits_proj, self.is_local),
+         )
 +        # HyperInkling: int8 W8A16 projections (`ops.linear_w8`); the bf16
 +        # weights are then dropped.
 +        self.w8: dict[str, W8Linear] | None = None
@@ -592,7 +404,7 @@ index 9f2a2cb896..b0c33a0e0e 100644
  
      def get_attn_backend(self) -> type[AttentionBackend]:
          return Inkling2AttentionBackend
-@@ -333,6 +344,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -337,6 +348,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
      def _project(
          self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
      ) -> list[torch.Tensor]:
@@ -601,7 +413,7 @@ index 9f2a2cb896..b0c33a0e0e 100644
          # ``linear`` on the weight bypasses the layer (and a LoRA wrapper's
          # forward), so the LoRA deltas are added here (no-op without LoRA).
          weight = self.qkvr.weight
-@@ -357,6 +370,23 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -361,6 +374,23 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          add_linear_lora(self.qkvr, v, x_v, [5])
          return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
  
@@ -625,7 +437,7 @@ index 9f2a2cb896..b0c33a0e0e 100644
      def _split_kv_cache(
          self, kv_cache: torch.Tensor
      ) -> tuple[torch.Tensor, torch.Tensor]:
-@@ -405,6 +435,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -409,6 +439,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
              output,
              pass_idx,
          )
@@ -635,7 +447,7 @@ index 9f2a2cb896..b0c33a0e0e 100644
          add_linear_lora(self.wo_ud, out, output)
          return out
 diff --git a/vllm/models/inkling2/nvidia/dspark.py b/vllm/models/inkling2/nvidia/dspark.py
-index 6e1755a18b..0309c8b137 100644
+index 6e1755a18b..156e2f5b4e 100644
 --- a/vllm/models/inkling2/nvidia/dspark.py
 +++ b/vllm/models/inkling2/nvidia/dspark.py
 @@ -5,6 +5,7 @@ through a small dense transformer over DFlare-mixed target-feature K/V, then a
@@ -899,7 +711,7 @@ index 6e1755a18b..0309c8b137 100644
 +            self.fold_q = QLinear(self.fold_weight)
 +            # Only the quantized copy is read; a refresh folds into a new one.
 +            self.fold_weight = None
-+            torch.cuda.empty_cache()
++            torch.accelerator.empty_cache()
  
      def context(self, hidden: torch.Tensor, f_rnn: torch.Tensor) -> torch.Tensor:
          """fp32 `rnn_proj` bias plus its `[hidden, f_rnn]` term for the
@@ -1030,12 +842,12 @@ index 6e1755a18b..0309c8b137 100644
 +            w1.weight.data = get_accelerator_view_from_cpu_tensor(
 +                w1.weight.data.cpu().pin_memory()
 +            )
-+        torch.cuda.empty_cache()
++        torch.accelerator.empty_cache()
 diff --git a/vllm/models/inkling2/nvidia/loop.py b/vllm/models/inkling2/nvidia/loop.py
-index bee8058353..daca53110a 100644
+index bce22c4a00..ffae75420f 100644
 --- a/vllm/models/inkling2/nvidia/loop.py
 +++ b/vllm/models/inkling2/nvidia/loop.py
-@@ -26,7 +26,10 @@ from .model import (
+@@ -28,7 +28,10 @@ from .model import (
      Inkling2ForConditionalGeneration,
      Inkling2Model,
  )
@@ -1046,7 +858,7 @@ index bee8058353..daca53110a 100644
  from .ops.linear import linear_k_groups
  from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
  from .ops.loop import blend_rms_norm, pair_rms_norm
-@@ -122,6 +125,15 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
+@@ -126,6 +129,15 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
          broadcast over streams) and `message`, each output RMS-normalized
          with its row of `norm_weight` `(S, D)`: bf16 `(S, T, D)`."""
          pair = pair_rms_norm(dest, message)
@@ -1063,10 +875,10 @@ index bee8058353..daca53110a 100644
          up = self.controller_gain_forget[streams]
          if use_sm12x_bf16_ll_gemm(pair, down):
 diff --git a/vllm/models/inkling2/nvidia/model.py b/vllm/models/inkling2/nvidia/model.py
-index 3e8ec87665..c9a2d6118e 100644
+index 8f33880448..719056003d 100644
 --- a/vllm/models/inkling2/nvidia/model.py
 +++ b/vllm/models/inkling2/nvidia/model.py
-@@ -82,6 +82,25 @@ class Inkling2LogitsProcessor(LogitsProcessor):
+@@ -81,6 +81,25 @@ class Inkling2LogitsProcessor(LogitsProcessor):
      """Use the low-M projection while preserving vocab gathering and softcaps."""
  
      def _apply_head(self, lm_head, hidden_states, embedding_bias):
@@ -1103,13 +915,11 @@ index 3e8ec87665..c9a2d6118e 100644
              else "nvfp4"
          )
          self.mlp = Inkling2MoE(config, expert_format, config.layer_visit_ids(layer_id))
-@@ -814,9 +833,82 @@ class Inkling2ForConditionalGeneration(
-                 loaded.add(name)
+@@ -807,7 +826,80 @@ class Inkling2ForConditionalGeneration(
+             loaded.add(name)
          if self.visual is not None:
              loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}
 +            self._hyperinkling_vision_host()
-         if missing := params.keys() - loaded:
-             raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
 +        self._hyperinkling_int8_heads()
          return loaded
  
@@ -1144,7 +954,7 @@ index 3e8ec87665..c9a2d6118e 100644
 +
 +            module.register_forward_pre_hook(load)
 +            module.register_forward_hook(drop)
-+        torch.cuda.empty_cache()
++        torch.accelerator.empty_cache()
 +
 +    def _hyperinkling_int8_heads(self) -> None:
 +        """HyperInkling: INT8 (group 128) token embeddings and LM head, from
@@ -1170,7 +980,7 @@ index 3e8ec87665..c9a2d6118e 100644
 +                    get_accelerator_view_from_cpu_tensor(t.cpu().pin_memory())
 +                    for t in (q, scale)
 +                )
-+                torch.cuda.empty_cache()
++                torch.accelerator.empty_cache()
 +            embed.hyperinkling_w8 = (q, scale)
 +
 +            def forward(module, input_ids):
@@ -1187,7 +997,7 @@ index 3e8ec87665..c9a2d6118e 100644
  
  __all__ = ["Inkling2ForConditionalGeneration"]
 diff --git a/vllm/models/inkling2/nvidia/moe.py b/vllm/models/inkling2/nvidia/moe.py
-index 93fe44c4a3..e96974721c 100644
+index 846e6ab1eb..c3fa91e501 100644
 --- a/vllm/models/inkling2/nvidia/moe.py
 +++ b/vllm/models/inkling2/nvidia/moe.py
 @@ -7,6 +7,7 @@ rank returns the full all-reduced bf16 output. Checkpoint names under
@@ -1198,10 +1008,10 @@ index 93fe44c4a3..e96974721c 100644
  from collections.abc import Callable, Sequence
  from typing import Literal, Protocol
  
-@@ -23,19 +24,69 @@ from vllm.distributed import (
- from vllm.forward_context import get_forward_context, is_forward_context_available
- from vllm.model_executor.model_loader.weight_utils import default_weight_loader
- from vllm.model_executor.utils import set_weight_attrs
+@@ -27,19 +28,69 @@ from vllm.model_executor.utils import (
+     replace_parameter,
+     set_weight_attrs,
+ )
 -from vllm.platforms import current_platform
  
 -from .ops import use_sm100_kernels
@@ -1271,7 +1081,7 @@ index 93fe44c4a3..e96974721c 100644
  
  
  class ExpertsLoRA(Protocol):
-@@ -102,7 +153,9 @@ class Inkling2Experts(nn.Module):
+@@ -106,7 +157,9 @@ class Inkling2Experts(nn.Module):
          self.topk = config.num_experts_per_tok
          self.gate_cap = config.mlp_gate_softcap
          self.up_cap = config.mlp_up_softcap
@@ -1281,7 +1091,7 @@ index 93fe44c4a3..e96974721c 100644
          hidden, inter = config.hidden_size, config.intermediate_size
          self.hidden_size, self.intermediate_size = hidden, inter
  
-@@ -111,6 +164,13 @@ class Inkling2Experts(nn.Module):
+@@ -115,6 +168,13 @@ class Inkling2Experts(nn.Module):
          scale_dtype = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
          self.shapes = ((2 * inter, hidden), (hidden, inter))
          for name, (n, k) in zip(("w13", "w2"), self.shapes):
@@ -1295,7 +1105,7 @@ index 93fe44c4a3..e96974721c 100644
              # Rows are shuffled and block scales swizzled (``block_scales``).
              self._register(
                  f"{name}_weight",
-@@ -148,15 +208,21 @@ class Inkling2Experts(nn.Module):
+@@ -152,15 +212,21 @@ class Inkling2Experts(nn.Module):
          )
          # Humming weights are repacked after loading.
          self.sm100 = use_sm100_kernels()
@@ -1319,7 +1129,7 @@ index 93fe44c4a3..e96974721c 100644
          if self.sm100:
              load_kernels(
                  (self.w13_weight, self.w2_weight),
-@@ -202,9 +268,19 @@ class Inkling2Experts(nn.Module):
+@@ -206,9 +272,19 @@ class Inkling2Experts(nn.Module):
          param.data.copy_(loaded)
  
      def process_weights_after_loading(self) -> None:
@@ -1340,25 +1150,22 @@ index 93fe44c4a3..e96974721c 100644
          for name in ("w13", "w2"):
              amax, denominator = self.scales(name)
              global_scale = None
-@@ -217,11 +293,12 @@ class Inkling2Experts(nn.Module):
+@@ -223,6 +299,14 @@ class Inkling2Experts(nn.Module):
                  getattr(self, f"{name}_weight_scale").data,
                  global_scale,
              )
--        self.humming = (
--            HummingNVFP4Experts(weights, self.shapes)
--            if self.humming_nvfp4
--            else HummingExperts(weights, self.shapes, self.nvfp4)
--        )
 +        if self.marlin:
++            # The Marlin copies replace the checkpoint layout.
 +            self.humming = MarlinExperts(weights, self.shapes, self.quant_format)
-+        elif self.humming_nvfp4:
-+            self.humming = HummingNVFP4Experts(weights, self.shapes)
-+        else:
-+            self.humming = HummingExperts(weights, self.shapes, self.nvfp4)
-         # The Humming copies replace the checkpoint layout.
-         for name in ("w13", "w2"):
-             for suffix in ("weight", "weight_scale"):
-@@ -274,7 +351,7 @@ class Inkling2Experts(nn.Module):
++            for name in ("w13", "w2"):
++                for suffix in ("weight", "weight_scale"):
++                    param = getattr(self, f"{name}_{suffix}")
++                    param.data = param.data.new_empty((0,))
++            return
+         humming = (
+             HummingNVFP4Experts(weights, self.shapes)
+             if self.humming_nvfp4
+@@ -287,7 +371,7 @@ class Inkling2Experts(nn.Module):
          Without `reduce`, returns the local expert rows and `src2dst` for
          the consumer to combine and reduce, or pushes their combine to the
          token shard owners."""
@@ -1367,7 +1174,7 @@ index 93fe44c4a3..e96974721c 100644
              src2dst, gammas, rows, tiles = routing
              gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
              m = plan.max_ctas
-@@ -341,6 +418,8 @@ class Inkling2MoE(nn.Module):
+@@ -354,6 +438,8 @@ class Inkling2MoE(nn.Module):
              torch.tensor([0, config.n_routed_experts], dtype=torch.int32),
              persistent=False,
          )
@@ -1376,7 +1183,7 @@ index 93fe44c4a3..e96974721c 100644
  
      def routed_expert_ids(self, x: torch.Tensor) -> torch.Tensor:
          """Each token's top-k expert ids `[T, topk]` over all experts: the
-@@ -382,7 +461,7 @@ class Inkling2MoE(nn.Module):
+@@ -395,7 +481,7 @@ class Inkling2MoE(nn.Module):
          is_padding = None
          if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
              is_padding = get_forward_context().is_padding
@@ -1385,7 +1192,7 @@ index 93fe44c4a3..e96974721c 100644
              selected = select_experts(
                  x,
                  gate.weight,
-@@ -392,6 +471,8 @@ class Inkling2MoE(nn.Module):
+@@ -405,6 +491,8 @@ class Inkling2MoE(nn.Module):
                  experts.expert_bounds,
                  is_padding,
              )
@@ -1421,7 +1228,7 @@ index cf240f8a32..76a3fdef22 100644
 +
 +    return current_platform.is_device_capability_family(80)
 diff --git a/vllm/models/inkling2/nvidia/ops/attention.py b/vllm/models/inkling2/nvidia/ops/attention.py
-index 3a1a024cdf..e65dba635e 100644
+index 08ea88a25e..90de6a833c 100644
 --- a/vllm/models/inkling2/nvidia/ops/attention.py
 +++ b/vllm/models/inkling2/nvidia/ops/attention.py
 @@ -395,7 +395,7 @@ def plan_decode_attention(
@@ -1444,7 +1251,7 @@ index 3a1a024cdf..e65dba635e 100644
  
  
  _EX2_ASM = tl.constexpr("ex2.approx.ftz.f32 $0, $1;")
-@@ -1400,5 +1402,5 @@ def _launch_rel_verify(
+@@ -1403,5 +1405,5 @@ def _launch_rel_verify(
          DRAFT=draft,
          WINDOW=window,
          num_warps=4,
@@ -1803,10 +1610,10 @@ index 293c39f635..c0f8c263f5 100644
              x.stride(0),
              0,
 diff --git a/vllm/models/inkling2/nvidia/ops/linear.py b/vllm/models/inkling2/nvidia/ops/linear.py
-index c87511e0c7..03aa0db462 100644
+index a0427a86c4..7ca27b64a3 100644
 --- a/vllm/models/inkling2/nvidia/ops/linear.py
 +++ b/vllm/models/inkling2/nvidia/ops/linear.py
-@@ -242,7 +242,7 @@ def k_group_partials(
+@@ -263,7 +263,7 @@ def k_group_partials(
              num_warps=4 if block_n == 64 else 8,
              num_stages=2 if small_smem else 4 if block_n == 64 else 3,
              enable_fp_fusion=False,
@@ -2901,22 +2708,8 @@ index 0000000000..862b939903
 +def gdc_launch_dependents():
 +    if _PDL:
 +        tl.extra.cuda.gdc_launch_dependents()
-diff --git a/vllm/models/inkling2/nvidia/ops/sconv.py b/vllm/models/inkling2/nvidia/ops/sconv.py
-index f4574fcaae..96d02bafab 100644
---- a/vllm/models/inkling2/nvidia/ops/sconv.py
-+++ b/vllm/models/inkling2/nvidia/ops/sconv.py
-@@ -263,7 +263,8 @@ def _conv(
-         + (safe_slot % N)[:, None] * stride_c_n
-         + cache_col[None, :]
-     )
--    tl.store(dst, cur, mask=tc_mask & valid[:, None])
-+    # Block 0 is the null block: tokens below the step's tail have no state.
-+    tl.store(dst, cur, mask=tc_mask & (slot >= N)[:, None])
- 
-     tap_args = (
-         x_ptr,
 diff --git a/vllm/models/inkling2/processing.py b/vllm/models/inkling2/processing.py
-index 1413a5a6d1..d1383cf419 100644
+index 96ad11df29..7cd91b543c 100644
 --- a/vllm/models/inkling2/processing.py
 +++ b/vllm/models/inkling2/processing.py
 @@ -11,6 +11,7 @@ from __future__ import annotations
@@ -2927,7 +2720,7 @@ index 1413a5a6d1..d1383cf419 100644
  from collections.abc import Mapping, Sequence
  from functools import cached_property
  from typing import Any, TypeAlias
-@@ -48,6 +49,8 @@ IMAGE_PAD_ID = 200054
+@@ -49,6 +50,8 @@ IMAGE_PAD_ID = 200054
  PATCH_SIZE = 40
  # Dummy (profiling) images are at most this many pixels per side.
  MAX_DUMMY_IMAGE_SIDE = 2048
@@ -2936,7 +2729,7 @@ index 1413a5a6d1..d1383cf419 100644
  
  ImageInput: TypeAlias = bytes | Image.Image | MediaWithBytes | np.ndarray
  
-@@ -101,8 +104,36 @@ class Inkling2ImageProcessor:
+@@ -107,8 +110,36 @@ class Inkling2ImageProcessor:
      def get_grid(width: int, height: int) -> tuple[int, int]:
          return math.ceil(height / PATCH_SIZE), math.ceil(width / PATCH_SIZE)
  
@@ -2974,7 +2767,7 @@ index 1413a5a6d1..d1383cf419 100644
          grids = [self.get_grid(pixels.shape[1], pixels.shape[0]) for pixels in decoded]
          out = torch.empty(
              (sum(rows * cols for rows, cols in grids), PATCH_SIZE, PATCH_SIZE, 3),
-@@ -175,12 +206,23 @@ class Inkling2DummyInputsBuilder(BaseDummyInputsBuilder[Inkling2ProcessingInfo])
+@@ -181,12 +212,23 @@ class Inkling2DummyInputsBuilder(BaseDummyInputsBuilder[Inkling2ProcessingInfo])
      ) -> MultiModalDataDict:
          # Largest square image whose tokens still fit in seq_len.
          side = min(MAX_DUMMY_IMAGE_SIDE, PATCH_SIZE * max(1, math.isqrt(seq_len)))
@@ -3002,7 +2795,7 @@ index 1413a5a6d1..d1383cf419 100644
          }
  
 diff --git a/vllm/models/inkling2/quant_config.py b/vllm/models/inkling2/quant_config.py
-index af504ebc6a..c1a70321e6 100644
+index b1713e3cf2..e02d4c9aee 100644
 --- a/vllm/models/inkling2/quant_config.py
 +++ b/vllm/models/inkling2/quant_config.py
 @@ -2,7 +2,8 @@
@@ -3015,15 +2808,16 @@ index af504ebc6a..c1a70321e6 100644
  `Inkling2MoE`. Every other layer runs unquantized.
  """
  
-@@ -19,19 +20,22 @@ from vllm.model_executor.layers.quantization.base_config import (
- )
- from vllm.models.inkling2.configs import INKLING2_ARCHITECTURES
+@@ -25,7 +26,7 @@ from vllm.transformers_utils.repo_utils import (
+ if TYPE_CHECKING:
+     from vllm.config import ModelConfig
  
 -_COMPUTE_DTYPES = ("float32", "bfloat16", "mxfp8", "nvfp4")
 +_COMPUTE_DTYPES = ("float32", "bfloat16", "mxfp8", "nvfp4", "int4_awq")
  
  
- class Inkling2QuantConfig(QuantizationConfig):
+ def load_inkling2_quant_config(model_config: ModelConfig) -> None:
+@@ -48,12 +49,15 @@ class Inkling2QuantConfig(QuantizationConfig):
      def __init__(self, config: dict[str, Any]) -> None:
          super().__init__()
          self.mxfp8_weights: set[str] = set()
@@ -3039,7 +2833,7 @@ index af504ebc6a..c1a70321e6 100644
  
      @classmethod
      def get_name(cls) -> QuantizationMethods:
-@@ -76,3 +80,9 @@ class Inkling2QuantConfig(QuantizationConfig):
+@@ -83,3 +87,9 @@ class Inkling2QuantConfig(QuantizationConfig):
      def is_mxfp8_layer(self, layer_id: int) -> bool:
          name = f"model.llm.layers.{layer_id}.mlp.experts.w13_weight"
          return name in self.mxfp8_weights
@@ -3050,7 +2844,7 @@ index af504ebc6a..c1a70321e6 100644
 +            return "int4"
 +        return "mxfp8" if self.is_mxfp8_layer(layer_id) else "nvfp4"
 diff --git a/vllm/models/inkling2/speculator.py b/vllm/models/inkling2/speculator.py
-index 6beae2b0d5..4a9870acea 100644
+index 7337efa662..b9dab9032f 100644
 --- a/vllm/models/inkling2/speculator.py
 +++ b/vllm/models/inkling2/speculator.py
 @@ -1,12 +1,16 @@
@@ -3073,7 +2867,7 @@ index 6beae2b0d5..4a9870acea 100644
  from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
  
 @@ -14,7 +18,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
- class Inkling2DSparkSpeculator(DSparkSpeculator):
+ class Inkling2DSparkSpeculator(DSparkSpeculator):  # unref: ignore[unused-class]
      _speculator_name = "Inkling2 DSpark"
  
 -    def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -3081,7 +2875,7 @@ index 6beae2b0d5..4a9870acea 100644
          super().__init__(vllm_config, device)
          config = self.draft_model_config.hf_config
          assert not self.sample_from_anchor
-@@ -34,6 +38,15 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):
+@@ -34,6 +38,15 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):  # unref: ignore[unused-class]
          self.f_rnn = torch.zeros(
              self.max_num_reqs, config.hidden_size, dtype=self.dtype, device=device
          )
@@ -3097,7 +2891,7 @@ index 6beae2b0d5..4a9870acea 100644
  
      def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
          # Draft base logits come from a bf16 GEMM, unlike the target's fp32 head.
-@@ -75,3 +88,121 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):
+@@ -75,3 +88,124 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):  # unref: ignore[unused-class]
                  logits = self.model.markov_logits(base_logits[:, i], bias)
                  prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
              self.draft_tokens[:num_reqs, i] = prev
@@ -3174,7 +2968,7 @@ index 6beae2b0d5..4a9870acea 100644
 +                    _W4Apply.install(linear)
 +                _W4Apply.install(mlp.down_proj)
 +            _W4Apply.install(draft.fc)
-+            torch.cuda.empty_cache()
++            torch.accelerator.empty_cache()
 +        return model
 +
 +
@@ -3184,7 +2978,10 @@ index 6beae2b0d5..4a9870acea 100644
 +    cache and the metadata builders, which follow the layers' backend."""
 +    from .nvidia.dspark import BlockDraftBackend
 +
++    # Chosen at load for the FlashInfer cache; `BlockDraftImpl` writes its own.
++    model.model._fused_context_kv_writer = None
 +    for layer in model.model.layers:
++        layer.self_attn.fuse_qknorm_rope_kv_insert = False
 +        attn = layer.self_attn.attn
 +        attn.attn_backend = BlockDraftBackend
 +        attn.impl = BlockDraftBackend.get_impl_cls()(
@@ -3267,7 +3064,7 @@ index d2cdfc1b21..f3bac416dd 100644
      def _is_dflash2(spec: "SpeculativeConfig") -> bool:
          draft = spec.draft_model_config
 diff --git a/vllm/parser/inkling.py b/vllm/parser/inkling.py
-index 28978eb954..f7fa16d73c 100644
+index c242a9c259..bbd61668ac 100644
 --- a/vllm/parser/inkling.py
 +++ b/vllm/parser/inkling.py
 @@ -26,16 +26,24 @@ from __future__ import annotations
@@ -3295,16 +3092,16 @@ index 28978eb954..f7fa16d73c 100644
  )
  
  from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
-@@ -49,7 +57,7 @@ from vllm.parser.engine.parser_engine_config import (
+@@ -48,7 +56,7 @@ from vllm.parser.engine.parser_engine_config import (
      ParserState,
      Transition,
  )
--from vllm.parser.utils import extract_json_member_object
-+from vllm.parser.utils import find_json_member_object
+-from vllm.parser.utils import extract_json_member_object, json_member_value_extender
++from vllm.parser.utils import find_json_member_object, json_member_value_extender
  from vllm.renderers.inkling_encoding import (
      AUDIO_END,
      CONTENT_AUDIO_INPUT,
-@@ -102,6 +110,9 @@ INKLING_CONTROL_TOKENS = (
+@@ -101,6 +109,9 @@ INKLING_CONTROL_TOKENS = (
  )
  
  
@@ -3314,7 +3111,7 @@ index 28978eb954..f7fa16d73c 100644
  def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
      """Carve the `args` object out of the tool-call JSON wrapper.
  
-@@ -111,14 +122,83 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
+@@ -110,14 +121,83 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
      converter, `_compute_arg_delta` streams the wrapper verbatim into
      the OpenAI `arguments` field (`converter is None -> raw delta`,
      unconditionally; `stream_arg_deltas=False` does not stop it).
@@ -3401,21 +3198,8 @@ index 28978eb954..f7fa16d73c 100644
 +    )
  
  
- def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
-@@ -130,9 +210,10 @@ def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
-     re-running the converter. Returns None before the value starts, so the
-     converter decides whether a string value may stream.
-     """
--    span = extract_json_member_object(raw_args, "args")
--    if span is None:
-+    bounds = find_json_member_object(raw_args, "args")
-+    if bounds is None:
-         return None
-+    span = raw_args[bounds[0] : bounds[1]]
-     depth = 0
-     in_string = escape = in_value = False
-     for ch in span:
-@@ -346,12 +427,17 @@ class InklingParser(ParserEngine):
+ _inkling_arg_value_extender = functools.partial(json_member_value_extender, key="args")
+@@ -291,12 +371,17 @@ class InklingParser(ParserEngine):
              return request
          structured_outputs = request.extract_structured_outputs()
          if structured_outputs is None or (
@@ -3436,7 +3220,7 @@ index 28978eb954..f7fa16d73c 100644
          json_format = structured_outputs_to_format(structured_outputs)
  
          vocab = self.vocab
-@@ -371,13 +457,9 @@ class InklingParser(ParserEngine):
+@@ -318,13 +403,9 @@ class InklingParser(ParserEngine):
              )
          output_format: Format
          if prefix is None:
@@ -3451,7 +3235,7 @@ index 28978eb954..f7fa16d73c 100644
                      model,
                      text,
                      json_format,
-@@ -386,7 +468,88 @@ class InklingParser(ParserEngine):
+@@ -333,7 +414,88 @@ class InklingParser(ParserEngine):
              )
          else:
              output_format = SequenceFormat(elements=[json_format, end])
@@ -3541,7 +3325,7 @@ index 28978eb954..f7fa16d73c 100644
          grammar = StructuredOutputsParams(structural_tag=json.dumps(tag.model_dump()))
          if isinstance(request, ChatCompletionRequest):
              request.structured_outputs = grammar
-@@ -394,7 +557,6 @@ class InklingParser(ParserEngine):
+@@ -341,7 +503,6 @@ class InklingParser(ParserEngine):
          else:
              request._parser_structured_outputs = grammar
          request._grammar_from_parser = True
@@ -3550,10 +3334,10 @@ index 28978eb954..f7fa16d73c 100644
      def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
          """Seed the initial parsing state from the prompt tail.
 diff --git a/vllm/parser/utils.py b/vllm/parser/utils.py
-index 4a771be285..90aaf2cec7 100644
+index 088507ca4b..8db5a0b0c7 100644
 --- a/vllm/parser/utils.py
 +++ b/vllm/parser/utils.py
-@@ -111,6 +111,13 @@ def extract_json_member_object(raw: str, key: str) -> str | None:
+@@ -115,6 +115,13 @@ def extract_json_member_object(raw: str, key: str) -> str | None:
      the previous one; the scanner is string/escape-aware so a matching literal
      inside another value cannot mislead it, and it recovers a partial span when
      the wrapper is truncated (where `json.loads` would fail)."""
@@ -3567,7 +3351,7 @@ index 4a771be285..90aaf2cec7 100644
      depth = 0
      in_string = False
      escape = False
-@@ -139,10 +146,7 @@ def extract_json_member_object(raw: str, key: str) -> str | None:
+@@ -143,10 +150,7 @@ def extract_json_member_object(raw: str, key: str) -> str | None:
                  return None
              if raw[value_start] != "{":
                  raise ValueError(f"member {key!r} must be a JSON object")
@@ -3579,233 +3363,11 @@ index 4a771be285..90aaf2cec7 100644
          elif ch in "{[":
              depth += 1
          elif ch in "}]":
-diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
-index f353aea0c9..78882a228e 100644
---- a/vllm/v1/core/kv_cache_manager.py
-+++ b/vllm/v1/core/kv_cache_manager.py
-@@ -538,6 +538,9 @@ class KVCacheManager:
-                 "computed tokens to adopt"
-             )
- 
-+        for manager in self.coordinator.single_type_managers:
-+            manager.note_shared_prefix(request)
-+
-         if new_computed_blocks is not None:
-             new_computed_block_list = new_computed_blocks.blocks
-             if self.retained_hit_group_ids:
-diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index e27b0ab855..f22a1929a6 100644
---- a/vllm/v1/core/sched/scheduler.py
-+++ b/vllm/v1/core/sched/scheduler.py
-@@ -91,6 +91,10 @@ from vllm.v1.metrics.stats import (
- )
- from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
- from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-+from vllm.v1.spec_decode.dynamic.adaptive_k import (
-+    AdaptiveVerifyLength,
-+    adaptive_candidates,
-+)
- from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
- from vllm.v1.spec_decode.metrics import SpecDecodingStats
- from vllm.v1.structured_output import StructuredOutputManager
-@@ -375,6 +379,10 @@ class Scheduler(SchedulerInterface):
-                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
-                 vllm_num_speculative_tokens=self.num_spec_tokens,
-             )
-+        # HyperInkling: the verify length chosen online (adaptive_k.py).
-+        self.adaptive_k: AdaptiveVerifyLength | None = None
-+        if self.dynamic_sd_lookup is not None and (cands := adaptive_candidates()):
-+            self.adaptive_k = AdaptiveVerifyLength(cands, self.num_spec_tokens)
- 
-         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
- 
-@@ -1788,9 +1796,11 @@ class Scheduler(SchedulerInterface):
-         # Dynamic speculative decoding: compute optimal K
-         num_spec_tokens_to_schedule = self.num_spec_tokens
-         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
--            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
--                len(num_scheduled_tokens)
--            ]
-+            num_spec_tokens_to_schedule = (
-+                self.dynamic_sd_lookup[len(num_scheduled_tokens)]
-+                if self.adaptive_k is None
-+                else self.adaptive_k.choose(len(num_scheduled_tokens))
-+            )
- 
-         scheduler_output = SchedulerOutput(
-             scheduled_new_reqs=new_reqs_data,
-@@ -2394,6 +2404,22 @@ class Scheduler(SchedulerInterface):
-         )
-         return GrammarOutput(structured_output_request_ids, bitmask)
- 
-+    @staticmethod
-+    def _uniform_decode_key(
-+        scheduler_output: SchedulerOutput,
-+    ) -> tuple[int, int] | None:
-+        """(batch, verify length) of a step whose every request decoded 1 + k
-+        tokens with the same k, else None (HyperInkling adaptive_k)."""
-+        tokens = scheduler_output.num_scheduled_tokens
-+        if not tokens:
-+            return None
-+        spec = scheduler_output.scheduled_spec_decode_tokens
-+        lengths = set(tokens.values())
-+        if len(lengths) != 1 or len(spec) != len(tokens):
-+            return None
-+        (n,) = lengths
-+        return len(tokens), n - 1
-+
-     def update_from_output(
-         self,
-         scheduler_output: SchedulerOutput,
-@@ -2412,6 +2438,10 @@ class Scheduler(SchedulerInterface):
-             model_runner_output.prompt_token_id_logprobs_dict
-         )
-         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
-+        if self.adaptive_k is not None:
-+            self.adaptive_k.observe_step(
-+                self._uniform_decode_key(scheduler_output)
-+            )
-         num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
-         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
-         pooler_outputs = model_runner_output.pooler_output
-@@ -2521,6 +2551,8 @@ class Scheduler(SchedulerInterface):
-                 num_sampled = self.num_sampled_tokens_per_step
-                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
-+                if self.adaptive_k is not None and not output_is_stale:
-+                    self.adaptive_k.observe_request(num_verified, num_accepted)
-                 # Rejections roll back num_computed_tokens (and, under async
-                 # scheduling, num_output_placeholders, which covers the spec
-                 # tokens). A stale rejection count predates the preemption
-diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
-index ae88ebf3d1..36b2ea44e1 100644
---- a/vllm/v1/core/single_type_kv_cache_manager.py
-+++ b/vllm/v1/core/single_type_kv_cache_manager.py
-@@ -280,6 +280,10 @@ class SingleTypeKVCacheManager(ABC):
-             and num_local_computed_tokens % self.block_size != 0
-         )
- 
-+    def note_shared_prefix(self, request: Request) -> None:
-+        """Called with the request before each allocation, for managers whose
-+        allocation depends on `request.shared_prefix_boundary`."""
-+
-     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
-         """Return a reservation, or None to use the allocation-based admission check."""
-         return None
-diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index 01348c27ff..1c72cf2a7f 100644
---- a/vllm/v1/engine/core.py
-+++ b/vllm/v1/engine/core.py
-@@ -129,6 +129,70 @@ HANDSHAKE_TIMEOUT_MINS = 5
- _R = TypeVar("_R")  # Return type for collective_rpc
- 
- 
-+class _StallSentinel:
-+    """Detects the "engine core stopped stepping while requests are live"
-+    failure class, and logs one warning line per stall episode.
-+
-+    The sentinel reads the scheduler's request counts itself on every tick
-+    rather than from a snapshot the main loop refreshes, so a core that stops
-+    stepping with a stale snapshot (e.g. a request parked
-+    WAITING_FOR_REMOTE_KVS while the loop falls through to the input queue)
-+    is still reported against its current state. `_last_done` is a plain
-+    float; a lock here could participate in
-+    exactly the cross-thread stall this class exists to report. While nothing is
-+    live the thread refreshes the clock, so idle time is not a stall. It is
-+    a daemon; it dies with the EngineCore process.
-+    """
-+
-+    def __init__(
-+        self,
-+        get_counts,
-+        threshold_s: float,
-+        check_interval_s: float = 5.0,
-+    ):
-+        self._get_counts = get_counts
-+        self._threshold_s = threshold_s
-+        self._check_interval_s = check_interval_s
-+        self._last_done = time.monotonic()
-+        self._stall_logged = False
-+        self._stop = threading.Event()
-+        self._thread = threading.Thread(
-+            target=self._run, name="EngineCoreStallSentinel", daemon=True
-+        )
-+        self._thread.start()
-+
-+    def step_done(self) -> None:
-+        # A step completed: refresh the clock.
-+        self._last_done = time.monotonic()
-+        self._stall_logged = False
-+
-+    def stop(self) -> None:
-+        self._stop.set()
-+
-+    def _run(self) -> None:
-+        while not self._stop.wait(self._check_interval_s):
-+            try:
-+                running, waiting = self._get_counts()
-+            except Exception:  # noqa: BLE001 - never kill the sentinel
-+                continue
-+            if running + waiting == 0:
-+                self._last_done = time.monotonic()
-+                continue
-+            gap = time.monotonic() - self._last_done
-+            if gap >= self._threshold_s and not self._stall_logged:
-+                self._stall_logged = True
-+                logger.warning(
-+                    "EngineCore stall: no completed step for %.0f s "
-+                    "(threshold %.0f s) while %d running / %d waiting "
-+                    "request(s) are live; the engine may have "
-+                    "stopped stepping (client streams will hold).",
-+                    gap,
-+                    self._threshold_s,
-+                    running,
-+                    waiting,
-+                )
-+
-+
- class EngineCore:
-     """Inner loop of vLLM's Engine."""
- 
-@@ -1448,6 +1512,24 @@ class EngineCoreProc(EngineCore):
-                 internal_dp_balancing,
-             )
- 
-+            # Optional stall sentinel (off by default):
-+            #   VLLM_ENGINE_STALL_SENTINEL_S=<seconds>
-+            # Warns once per episode when the core stops completing steps
-+            # while requests are still alive -- the failure class that logs
-+            # nothing else in V1 (no stats line, no completion line, no
-+            # error). Constructed here, after super().__init__(), because
-+            # that is what creates self.scheduler.
-+            self._stall_sentinel: _StallSentinel | None = None
-+            _stall_thresh = envs.VLLM_ENGINE_STALL_SENTINEL_S
-+            if _stall_thresh > 0:
-+                self._stall_sentinel = _StallSentinel(
-+                    self.scheduler.get_request_counts, _stall_thresh
-+                )
-+                logger.info(
-+                    "EngineCore stall sentinel enabled (threshold %.0f s)",
-+                    _stall_thresh,
-+                )
-+
-             # Initialize fault tolerance settings.
-             self.enable_fault_tolerance = (
-                 vllm_config.parallel_config.enable_fault_tolerance
-@@ -1936,6 +2018,8 @@ class EngineCoreProc(EngineCore):
-             self.output_queue.put_nowait(output)
-         # Post-step hook.
-         self.post_step(model_executed)
-+        if self._stall_sentinel is not None:
-+            self._stall_sentinel.step_done()
- 
-         # If no model execution happened but there is still scheduler work
-         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
-diff --git a/vllm/v1/spec_decode/dynamic/adaptive_k.py b/vllm/v1/spec_decode/dynamic/adaptive_k.py
+diff --git a/vllm/v1/core/sched/adaptive_k.py b/vllm/v1/core/sched/adaptive_k.py
 new file mode 100644
 index 0000000000..aef9adde49
 --- /dev/null
-+++ b/vllm/v1/spec_decode/dynamic/adaptive_k.py
++++ b/vllm/v1/core/sched/adaptive_k.py
 @@ -0,0 +1,133 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -3940,11 +3502,199 @@ index 0000000000..aef9adde49
 +            self.cost[key] = (ms, 1)
 +        else:
 +            self.cost[key] = (old[0] + _COST_EMA * (ms - old[0]), old[1] + 1)
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 374fb0336c..fcb0a52d6b 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -47,6 +47,7 @@ from vllm.v1.core.encoder_cache_manager import (
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock
++from vllm.v1.core.sched.adaptive_k import AdaptiveVerifyLength, adaptive_candidates
+ from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+ from vllm.v1.core.sched.output import (
+@@ -384,6 +385,10 @@ class Scheduler(SchedulerInterface):
+                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                 vllm_num_speculative_tokens=self.num_spec_tokens,
+             )
++        # HyperInkling: the verify length chosen online (adaptive_k.py).
++        self.adaptive_k: AdaptiveVerifyLength | None = None
++        if self.dynamic_sd_lookup is not None and (cands := adaptive_candidates()):
++            self.adaptive_k = AdaptiveVerifyLength(cands, self.num_spec_tokens)
+ 
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+ 
+@@ -1986,9 +1991,11 @@ class Scheduler(SchedulerInterface):
+         # Dynamic speculative decoding: compute optimal K
+         num_spec_tokens_to_schedule = self.num_spec_tokens
+         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+-                len(num_scheduled_tokens)
+-            ]
++            num_spec_tokens_to_schedule = (
++                self.dynamic_sd_lookup[len(num_scheduled_tokens)]
++                if self.adaptive_k is None
++                else self.adaptive_k.choose(len(num_scheduled_tokens))
++            )
+ 
+         scheduler_output = SchedulerOutput(
+             scheduled_new_reqs=new_reqs_data,
+@@ -2709,6 +2716,22 @@ class Scheduler(SchedulerInterface):
+         request.prefill_remaining_token_num = remaining
+         return remaining
+ 
++    @staticmethod
++    def _uniform_decode_key(
++        scheduler_output: SchedulerOutput,
++    ) -> tuple[int, int] | None:
++        """(batch, verify length) of a step whose every request decoded 1 + k
++        tokens with the same k, else None (HyperInkling adaptive_k)."""
++        tokens = scheduler_output.num_scheduled_tokens
++        if not tokens:
++            return None
++        spec = scheduler_output.scheduled_spec_decode_tokens
++        lengths = set(tokens.values())
++        if len(lengths) != 1 or len(spec) != len(tokens):
++            return None
++        (n,) = lengths
++        return len(tokens), n - 1
++
+     def update_from_output(
+         self,
+         scheduler_output: SchedulerOutput,
+@@ -2727,6 +2750,8 @@ class Scheduler(SchedulerInterface):
+             model_runner_output.prompt_token_id_logprobs_dict
+         )
+         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
++        if self.adaptive_k is not None:
++            self.adaptive_k.observe_step(self._uniform_decode_key(scheduler_output))
+         num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
+         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
+         pooler_outputs = model_runner_output.pooler_output
+@@ -2873,6 +2898,8 @@ class Scheduler(SchedulerInterface):
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
++                if self.adaptive_k is not None and not output_is_stale:
++                    self.adaptive_k.observe_request(num_verified, num_accepted)
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec
+                 # tokens). A stale rejection count predates the preemption
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index fc956a5f19..f7c8a5c0e1 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -138,6 +138,70 @@ HANDSHAKE_TIMEOUT_MINS = 5
+ _R = TypeVar("_R")  # Return type for collective_rpc
+ 
+ 
++class _StallSentinel:
++    """Detects the "engine core stopped stepping while requests are live"
++    failure class, and logs one warning line per stall episode.
++
++    The sentinel reads the scheduler's request counts itself on every tick
++    rather than from a snapshot the main loop refreshes, so a core that stops
++    stepping with a stale snapshot (e.g. a request parked
++    WAITING_FOR_REMOTE_KVS while the loop falls through to the input queue)
++    is still reported against its current state. `_last_done` is a plain
++    float; a lock here could participate in
++    exactly the cross-thread stall this class exists to report. While nothing is
++    live the thread refreshes the clock, so idle time is not a stall. It is
++    a daemon; it dies with the EngineCore process.
++    """
++
++    def __init__(
++        self,
++        get_counts,
++        threshold_s: float,
++        check_interval_s: float = 5.0,
++    ):
++        self._get_counts = get_counts
++        self._threshold_s = threshold_s
++        self._check_interval_s = check_interval_s
++        self._last_done = time.monotonic()
++        self._stall_logged = False
++        self._stop = threading.Event()
++        self._thread = threading.Thread(
++            target=self._run, name="EngineCoreStallSentinel", daemon=True
++        )
++        self._thread.start()
++
++    def step_done(self) -> None:
++        # A step completed: refresh the clock.
++        self._last_done = time.monotonic()
++        self._stall_logged = False
++
++    def stop(self) -> None:
++        self._stop.set()
++
++    def _run(self) -> None:
++        while not self._stop.wait(self._check_interval_s):
++            try:
++                running, waiting = self._get_counts()
++            except Exception:  # noqa: BLE001 - never kill the sentinel
++                continue
++            if running + waiting == 0:
++                self._last_done = time.monotonic()
++                continue
++            gap = time.monotonic() - self._last_done
++            if gap >= self._threshold_s and not self._stall_logged:
++                self._stall_logged = True
++                logger.warning(
++                    "EngineCore stall: no completed step for %.0f s "
++                    "(threshold %.0f s) while %d running / %d waiting "
++                    "request(s) are live; the engine may have "
++                    "stopped stepping (client streams will hold).",
++                    gap,
++                    self._threshold_s,
++                    running,
++                    waiting,
++                )
++
++
+ class EngineCore:
+     """Inner loop of vLLM's Engine."""
+ 
+@@ -1473,6 +1537,24 @@ class EngineCoreProc(EngineCore):
+                 internal_dp_balancing,
+             )
+ 
++            # Optional stall sentinel (off by default):
++            #   VLLM_ENGINE_STALL_SENTINEL_S=<seconds>
++            # Warns once per episode when the core stops completing steps
++            # while requests are still alive -- the failure class that logs
++            # nothing else in V1 (no stats line, no completion line, no
++            # error). Constructed here, after super().__init__(), because
++            # that is what creates self.scheduler.
++            self._stall_sentinel: _StallSentinel | None = None
++            _stall_thresh = envs.VLLM_ENGINE_STALL_SENTINEL_S
++            if _stall_thresh > 0:
++                self._stall_sentinel = _StallSentinel(
++                    self.scheduler.get_request_counts, _stall_thresh
++                )
++                logger.info(
++                    "EngineCore stall sentinel enabled (threshold %.0f s)",
++                    _stall_thresh,
++                )
++
+             # Initialize fault tolerance settings.
+             self.enable_fault_tolerance = (
+                 vllm_config.parallel_config.enable_fault_tolerance
+@@ -1983,6 +2065,8 @@ class EngineCoreProc(EngineCore):
+             self.output_queue.put_nowait(output)
+         # Post-step hook.
+         self.post_step(model_executed)
++        if self._stall_sentinel is not None:
++            self._stall_sentinel.step_done()
+ 
+         # If no model execution happened but there is still scheduler work
+         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
 diff --git a/vllm/v1/structured_output/backend_xgrammar.py b/vllm/v1/structured_output/backend_xgrammar.py
-index d5c2ec4ecc..9d2620836e 100644
+index 65278c2ea1..de04220601 100644
 --- a/vllm/v1/structured_output/backend_xgrammar.py
 +++ b/vllm/v1/structured_output/backend_xgrammar.py
-@@ -161,7 +161,13 @@ class XgrammarBackend(StructuredOutputBackend):
+@@ -167,7 +167,13 @@ class XgrammarBackend(StructuredOutputBackend):
              )
          elif request_type == StructuredOutputOptions.STRUCTURAL_TAG:
              s_tag = json.loads(grammar_spec)
@@ -3959,7 +3709,7 @@ index d5c2ec4ecc..9d2620836e 100644
                  # Falling back to deprecated method of compiling structural tag
                  tags = [
                      xgr.StructuralTagItem(
-@@ -570,3 +576,36 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
+@@ -576,3 +582,36 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
          "XGrammar structured outputs backend "
          "does not support this structured outputs specification"
      )
@@ -3997,7 +3747,7 @@ index d5c2ec4ecc..9d2620836e 100644
 +    tag.format = convert(tag.format)
 +    return tag
 diff --git a/vllm/v1/worker/extensible_kv_cache.py b/vllm/v1/worker/extensible_kv_cache.py
-index 079fffb171..911ec62d04 100644
+index a7bd6918f2..51e9b20c3f 100644
 --- a/vllm/v1/worker/extensible_kv_cache.py
 +++ b/vllm/v1/worker/extensible_kv_cache.py
 @@ -4,6 +4,7 @@
@@ -4008,7 +3758,7 @@ index 079fffb171..911ec62d04 100644
  from bisect import bisect_right
  from collections.abc import Generator
  from contextlib import contextmanager
-@@ -606,6 +607,7 @@ def measure_kv_cache_bytes(
+@@ -624,6 +625,7 @@ def measure_kv_cache_bytes(
      torch_reserve_growth_bytes: int = 0,
      margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
      margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
@@ -4016,7 +3766,7 @@ index 079fffb171..911ec62d04 100644
  ) -> int:
      """Bytes the KV cache may occupy given the memory measured after warmup.
  
-@@ -616,9 +618,15 @@ def measure_kv_cache_bytes(
+@@ -634,9 +636,15 @@ def measure_kv_cache_bytes(
      larger of transient_peak_bytes and torch_reserve_growth_bytes is then kept
      free in full. The margin guards physical memory, so it never reduces an
      explicit budget that already leaves that much free.
@@ -4032,7 +3782,7 @@ index 079fffb171..911ec62d04 100644
      margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
      available = min(requested_memory - non_kv_used, headroom - margin)
      available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
-@@ -653,6 +661,9 @@ def measure_kv_cache_blocks(
+@@ -671,6 +679,9 @@ def measure_kv_cache_blocks(
          transient_peak_bytes=transient_peak,
          torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
      )

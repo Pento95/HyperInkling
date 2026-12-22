@@ -27,7 +27,7 @@ CKPT = os.path.join(
     os.path.dirname(__file__),
     "..",
     "models",
-    "Inkling-2-Mini",
+    os.environ.get("SOURCE_MODEL", "Inkling-2-Mini"),  # any NVFP4/MXFP8 release or fine-tune
     "model-00001-of-00001.safetensors",
 )
 HIDDEN, INTER, TOPK, EXPERTS = 2304, 1152, 8, 128

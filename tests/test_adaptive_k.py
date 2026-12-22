@@ -1,6 +1,6 @@
-"""The online verify length (vllm/v1/spec_decode/dynamic/adaptive_k.py). No GPU."""
+"""The online verify length (vllm/v1/core/sched/adaptive_k.py). No GPU."""
 
-from vllm.v1.spec_decode.dynamic.adaptive_k import AdaptiveVerifyLength
+from vllm.v1.core.sched.adaptive_k import AdaptiveVerifyLength
 
 
 def test_a_step_without_drafts_keeps_the_acceptance():

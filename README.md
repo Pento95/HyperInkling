@@ -2,7 +2,7 @@
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Thinking Machines
 Lab, Apache-2.0) on one RTX 3090 / 3090 Ti, with vLLM.** Text and images (document pages),
-tool calls, strict JSON output, ~349k tokens of context per request, several requests at
+tool calls, strict JSON output, ~374k tokens of context per request, several requests at
 once, and speculative decoding with the DFlash2 drafter (or the model's own DSpark).
 
 Upstream vLLM runs Inkling 2 on Ampere too, with the released checkpoint: 19 GB of weights,
@@ -80,7 +80,7 @@ works; 64 GB lets the prefix-cache CPU tier hold long shared prompts.
 ### Without Docker
 
 ```bash
-scripts/setup-vllm.sh            # vllm/ = vLLM main at patches/BASE (+ #71067) + our patch
+scripts/setup-vllm.sh            # vllm/ = vLLM main at patches/BASE + our two patches
 scripts/build-vllm.sh            # venv/, sm86 only (~30-60 min)
 hf download Pentium95/Inkling-2-Mini-W4A16-g128-gptq --local-dir models/Inkling-2-Mini-W4A16-g128-gptq
 python3 scripts/wizard.py         # the same questions, writes .env
@@ -151,27 +151,27 @@ Longest single request, 8 requests at once, KV at 8 bits, the defaults otherwise
 
 | vision tower | DFlash2 (default) | DSpark | no speculation |
 |---|---|---|---|
-| on the GPU (default) | **349k** | 340k | 431k |
-| in host RAM | 390k | 375k | 471k |
-| none (text only) | 388k | 377k | 473k |
+| on the GPU (default) | **374k** | 364k | 452k |
+| in host RAM | 412k | 398k | 491k |
+| none (text only) | 415k | 399k | 496k |
 
-With DFlash2 and the vision tower on the GPU: 374k at 1 request, 357k at 6, 333k at 16, 306k at 32,
-255k at 64. Async scheduling off gives ~18k more; a prefill chunk of 1024 ~13k more. Without
-speculation, without the vision tower, with async scheduling off and a 1024 prefill chunk: **500k**
-at 1 request (495k at 6), as far as the 24 GiB allow, not to the model's 1M.
+With DFlash2 and the vision tower on the GPU: 397k at 1 request, 380k at 6, 358k at 16, 330k at 32,
+276k at 64. Async scheduling off gives ~15k more; a prefill chunk of 1024 ~14k more. Without
+speculation, without the vision tower, with async scheduling off and a 1024 prefill chunk: **516k**
+at 1 request (513k at 6), as far as the 24 GiB allow, not to the model's 1M.
 
 | knob | default | what it does | context / VRAM | speed |
 |---|---|---|---|---|
-| `SPEC` | `dflash2` | speculative decoding: `dflash2` (the DFlash2 drafter, `DFLASH2_MODEL`), `dspark` (the checkpoint's own) or `off` | `dflash2` 349k, `dspark` 340k, `off` 431k | see "Which drafter" above |
+| `SPEC` | `dflash2` | speculative decoding: `dflash2` (the DFlash2 drafter, `DFLASH2_MODEL`), `dspark` (the checkpoint's own) or `off` | `dflash2` 374k, `dspark` 364k, `off` 452k | see "Which drafter" above |
 | `MAX_LEN` | `auto` | longest request: `auto` is what the KV cache holds after warmup; a number caps it (and the boot fails if it does not fit) | none | none |
 | `KEEP_FREE_GB` | 2 | GPU memory kept free after warmup (never below the activation peak vLLM measures); the KV cache gets the rest. The wizard offers 1.5 to 3.5, +1 for a monitor on the GPU | 0.5 less: ~29k tokens more; 1.0 ran out of memory under load | none |
-| `ASYNC` | 1 | async scheduling (two steps in flight) | off: ~18k tokens more | off: -3 to -4% decode |
-| `NBT` | 2048 | prefill chunk (and image encodings per step) | 1024: ~13k tokens more | 1024: -8% prefill, same decode |
+| `ASYNC` | 1 | async scheduling (two steps in flight) | off: ~15k tokens more | off: -3 to -4% decode |
+| `NBT` | 2048 | prefill chunk (and image encodings per step) | 1024: ~14k tokens more | 1024: -8% prefill, same decode |
 | `LONG_PREFILL` | `NBT`/2 | most tokens of one prompt per step while other requests are there (no limit when it is alone); 0 = off | none | short prompts beside a 120k prefill: TTFT 26.6 -> 1.9 s; that prefill +19% |
-| `IMAGES` | 50 | images per request; 0 = no vision tower | 0: ~39k tokens more | no images |
-| `HYPERINKLING_VISION_HOST` | 0 | vision tower weights in host RAM, copied to the GPU layer by layer per image | 1: ~41k tokens more | +27 ms per A4 page |
+| `IMAGES` | 50 | images per request; 0 = no vision tower | 0: ~42k tokens more | no images |
+| `HYPERINKLING_VISION_HOST` | 0 | vision tower weights in host RAM, copied to the GPU layer by layer per image | 1: ~39k tokens more | +27 ms per A4 page |
 | `IMAGE_MAX_W` / `_H` | 1040 x 1560 | largest image: 1,014 tokens, an A4 page at ~126 ppi (two per 2048 chunk); larger ones are scaled down to it | A4 at 300 ppi (2480 x 3508, with `ENCODER_CACHE=16384`): ~5.5x the tokens per page | 300 ppi: ~5.5x the prefill per page |
-| `MAX_SEQS` | 8 | requests at once | 374k at 1, 357k at 6, 349k at 8, 333k at 16, 255k at 64 | more aggregate decode |
+| `MAX_SEQS` | 8 | requests at once | 397k at 1, 380k at 6, 374k at 8, 358k at 16, 276k at 64 | more aggregate decode |
 | `KV_OFFLOAD_GB` | `auto` (60% of RAM - 8 GiB, at most 36) | prefix-cache tier in host RAM (`/dev/shm`) | host RAM only | evicted prefixes come back in 0.1 s instead of seconds |
 | `HYPERINKLING_SPEC_ADAPTIVE` | `2,4,7` | verify length chosen per step from these; empty = the fixed `SPEC_K` schedule | ~5k tokens | with the lookup, against `SPEC_K`: +43% copying, +4-10% on free text and code, within noise at 6 requests |
 | `HYPERINKLING_LOOKUP` | 1 | drafts copied from the request's own context instead of the drafter's on a match of 8 tokens or more (lossless) | 6 MB | +10% while copying |

@@ -98,12 +98,12 @@ server at boot.
 
 | vision tower | DFlash2 (default) | DSpark | no speculation |
 |---|---|---|---|
-| on the GPU (default) | **349k** | 340k | 431k |
-| in host RAM | 390k | 375k | 471k |
-| none (text only) | 388k | 377k | 473k |
+| on the GPU (default) | **374k** | 364k | 452k |
+| in host RAM | 412k | 398k | 491k |
+| none (text only) | 415k | 399k | 496k |
 
-Async scheduling off gives ~18k more, a 1024-token prefill chunk ~13k more. Without speculation
-and the vision tower, async off, chunk 1024: 500k.
+Async scheduling off gives ~15k more, a 1024-token prefill chunk ~14k more. Without speculation
+and the vision tower, async off, chunk 1024: 516k.
 
 ## Use
 

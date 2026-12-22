@@ -11,7 +11,7 @@ fetched with `hf download --include` only when chosen.
 | 4, speed and upstream | 58, 64, 22, 10, 7, 21 |
 | 5, tool calls | 61 |
 
-Released: `ghcr.io/pento95/hyperinkling:0.1.8` (compose default) and four HF checkpoints, the
+Released: `ghcr.io/pento95/hyperinkling:0.1.9` (compose default) and four HF checkpoints, the
 original (README = docs/MODEL_CARD.md), OpenUncensored's (docs/MODEL_CARD_UNCENSORED.md), Swift
 (docs/MODEL_CARD_SWIFT.md) and Unbound (docs/MODEL_CARD_UNBOUND.md): re-upload a card when it changes. A new image goes with a new
 tag (`scripts/build-image.sh` refuses a published one) and the compose default.
@@ -70,7 +70,7 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
 
 60. **CPU-tier miss at prompt length 63 modulo 64** [NS]: such a prompt is not found in host RAM the first
     time (13 other lengths are; a second recompute makes it hit). Also before the rebase. Look at
-    `SconvStateManager`'s tail against the chunk that the first generated token completes.
+    the conv state's tail (`SparseSlidingWindowManager`) against the chunk that the first generated token completes.
 13. **Drafter W4 at 6-16 requests** [NS]: past ~21 rows the W4 kernels
     are tensor-core bound (int4 halves the bytes per MAC, so the bound comes at half the
     rows of INT8): 1.3 ms per step at 6 requests. fp16 accumulation doubles the MMA rate on
@@ -87,8 +87,8 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     bf16, ~10k tokens of KV); long-document acceptance (DSpark is 10-30% ahead at 8-32k, from ~3k
     tokens of prompt); the drafts on image turns (text only today); the SM8x block attention
     (`BlockDraftImpl`) upstream after #71067; published checkpoints keep `mtp.safetensors` (636 MB)
-    for `SPEC=dspark`. A BF16 draft KV still trips `SconvStateManager`'s hit-alignment assert (the
-    alignment is set before the draft's pages are known); the FP8 one costs no acceptance.
+    for `SPEC=dspark`. vLLM's one-launch QK-norm/RoPE/KV write (`fused_qknorm_rope_cache`, FlashInfer backend only)
+    is off with `BlockDraftImpl`: worth porting to its cache if the draft step shows it.
 
 7. **Per-request verify length** [BS draft policy, vLLM adaptive verification]: needs decode
    graphs with per-request query lengths; docs/varlen-decode-investigation.md maps the
@@ -105,7 +105,7 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     unfused path.
     Measured at 6 requests: the controller chain (`pair_rms`, `down_split`,
     `up_from_partials`, `blend_rms_norm`) is 18 us per visit, but `blend`'s RMSNorm sums the
-    whole row in one `tl.sum` and `up` must stay a `tl.dot`, so they cannot merge bitwise;
+    row as a head and a tail (`tl.sum` each, warps by row count) and `up` must stay a `tl.dot`, so they cannot merge bitwise;
     `pair_rms` into `down_split` saves ~0.1 ms, `attn_res_row` (0.53 ms) is the other
     candidate: ~1-2% in all.
 21. **Rust frontend** for the native build: vendored OpenSSL needs Perl `FindBin` (the
@@ -156,7 +156,7 @@ own structure, **[NS]** ours (measurements in this repo, nsys profiles).
     make them repeatable. The dot-leader pages of 56 are a public single-turn case.
 65. **DFly2 drafter** ([shisuiki/Inkling-2-Mini-DFly2](https://huggingface.co/shisuiki/Inkling-2-Mini-DFly2)):
     a 3-layer block drafter (320M params) with no KV or conv state of its own: it reads the target's KV of
-    layers 20, 22, 23. Draft memory goes back to context: SPEC=dflash2 serves 349k tokens, `off` 431k (how
+    layers 20, 22, 23. Draft memory goes back to context: SPEC=dflash2 serves 374k tokens, `off` 452k (how
     much of the gap is DFlash2's draft KV is not measured). Claims 3.65 accepted per step against DSpark's
     3.05 (temperature 0); never compared with DFlash2. No vLLM support: the `dfly` method exists for HY4
     (GLM-5.3 #70843 and DeepSeek-V4.1 #70137 open on it), nothing for `inkling2_dfly2_kv`. It runs only in

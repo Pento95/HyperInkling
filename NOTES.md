@@ -67,12 +67,12 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   projects a full layer's q/k/v (three different inputs) in one launch.
 - **Marlin for the experts**: the best MoE W4A16 kernel available here; at decode it reads
   ~900 GB/s.
-- **The sconv conv-state cache holds only each step's tail** (`SconvStateManager`): the
+- **The sconv conv-state cache holds only each step's tail** (vLLM's `SparseSlidingWindowManager`): the
   conv reads cached taps only for a step's first 3 tokens, so a step needs real blocks for
-  the window, the drafts in flight and one prefix-hit alignment (64 tokens), not for its
-  whole prefill chunk. Plus the window below the shared-prefix junction vLLM detects (where
-  requests with the same system prompt diverge): without it they would hit only when a step
-  happens to end there (`bench/prefix_hit.py`).
+  the window and the drafts in flight, not for its whole prefill chunk. Plus the window below
+  each position a later request can resume at: the prompt's end and the shared-prefix junction
+  (where requests with the same system prompt diverge; `bench/prefix_hit.py`). It needs the
+  prefix-cache retention interval at 0 (vLLM's default), else whole chunks are backed.
 - **Host memory in the KV's address range**: `cuMemCreate` with a `HOST_NUMA` location maps
   beside device pages (VMM), and Triton kernels read it unchanged at ~25 GB/s. Decode reads a
   block once per step; prefill attention reads the KV once per query tile, so host pages must
@@ -137,9 +137,9 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   (vllm#70581); `HYPERINKLING_DRAFT_KV_FP8=1` (default) keeps it FP8. For DFlash2 it costs no
   acceptance: the draft's |K| stays under 14 and |V| under 72 (E4M3 saturates at 448), offline
   3.35 tokens per step against 3.34 exact.
-- **Longest request** (DSpark, vision tower on the GPU, 8 requests, FP8 KV): 340k,
-  357k with async off (`docs/memory_matrix.tsv`). The global layers hold almost all of it; async scheduling costs
-  ~17k tokens (two in-flight tails) for +3-4% decode.
+- **Longest request** (DSpark, vision tower on the GPU, 8 requests, FP8 KV): 364k,
+  378k with async off (`docs/memory_matrix.tsv`). The global layers hold almost all of it; async scheduling costs
+  ~14k tokens (two in-flight tails) for +3-4% decode.
 - **The KV pool keeps `KEEP_FREE_GB` (2 GiB) free after warmup, not vLLM's ~3.25.** With `MAX_LEN=auto` vLLM
   sizes the extensible KV cache from the memory free after warmup, less the larger of the activation peak T (1.57
   GiB) and torch's reservation growth G (2.07), plus a margin `max(1 GiB, 0.75 T)` (`measure_kv_cache_bytes`).

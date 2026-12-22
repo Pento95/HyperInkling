@@ -1,4 +1,4 @@
-# No GPU here: the patch applies to its base, the Python lints, the wizard runs.
+# No GPU here: the patches apply to their base, the Python lints, the wizard runs.
 name: checks
 on: [push, pull_request]
 
@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Apply the patch to patches/BASE
+      - name: Apply the patches to patches/BASE
         run: |
           git config --global user.email ci@localhost
           git config --global user.name ci

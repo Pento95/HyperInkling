@@ -1,0 +1,490 @@
+From 8333e508adacbb71b88f485934077c714b7cd2b7 Mon Sep 17 00:00:00 2001
+From: Pento95 <173375476+Pento95@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:02:31 +0100
+Subject: [PATCH] [Spec Decode][Model] Inkling 2: DFlash2 drafts read the
+ reference's layers and soft cap
+
+Inkling 2 targets get their own DFlash2 speculator config, registered by
+target model type: the draft's target_layer_ids are used as-is (layer visits
+then the final-norm output, no DFlash +1) and checked against the target.
+DFlash2 drafts can soft-cap the selector's summed scores
+(selector_softcap_mode "after_correction").
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Pento95 <173375476+Pento95@users.noreply.github.com>
+---
+ tests/models/inkling2/test_dflash2.py         | 185 ++++++++++++++++++
+ vllm/model_executor/models/qwen3_dflash2.py   |  25 ++-
+ vllm/models/inkling2/speculator_config.py     |  78 ++++++++
+ .../gpu/spec_decode/dflash2/speculator.py     |   3 +
+ .../gpu/spec_decode/speculator_config.py      |  59 ++++--
+ 5 files changed, 331 insertions(+), 19 deletions(-)
+ create mode 100644 tests/models/inkling2/test_dflash2.py
+
+diff --git a/tests/models/inkling2/test_dflash2.py b/tests/models/inkling2/test_dflash2.py
+new file mode 100644
+index 0000000000..6a95bb1a4b
+--- /dev/null
++++ b/tests/models/inkling2/test_dflash2.py
+@@ -0,0 +1,185 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Inkling2 with DFlash2 drafts: the config chosen for the target, the
++capture ids it hands the target and the selector's soft cap."""
++
++from types import SimpleNamespace
++from unittest import mock
++
++import pytest
++import torch
++
++from vllm.model_executor.models.qwen3_dflash2 import (
++    CandidateSelector,
++    _score_edges_reference,
++)
++from vllm.models.inkling2.speculator_config import Inkling2DFlash2SpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode import speculator_config as sc
++from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
++    get_eagle3_aux_layers_from_config,
++)
++from vllm.v1.worker.gpu.spec_decode.lilicorr.config import LiLiCorrSpeculatorConfig
++
++_SPEC_DECODE = "vllm.v1.worker.gpu.spec_decode"
++_DFLASH2 = f"{_SPEC_DECODE}.dflash2.config.DFlash2SpeculatorConfig"
++_DFLASH = f"{_SPEC_DECODE}.dflash.config.DFlashSpeculatorConfig"
++_LILICORR = f"{_SPEC_DECODE}.lilicorr.config.LiLiCorrSpeculatorConfig"
++
++
++def _spec(
++    text_model_type="inkling2_loop_text",
++    ids=(5, 23, 41, 48),
++    dflash2=True,
++    declared=None,
++):
++    # Inkling 2 Mini: 24 layers, a 12-layer core run 3 times, 48 visits.
++    text = SimpleNamespace(
++        model_type=text_model_type,
++        loop_config={"num_passes": 3},
++        num_loop_passes=3,
++        num_layer_visits=48,
++        hidden_size=2304,
++    )
++    draft_hf = SimpleNamespace(
++        architectures=["DFlash2DraftModel" if dflash2 else "DFlashDraftModel"],
++        hidden_size=2304,
++        num_target_layers=48,
++        dflash_config={"target_layer_ids": list(ids), "block_size": 8},
++    )
++    return SimpleNamespace(
++        method="dflash",
++        custom_method=None,
++        num_speculative_tokens=None,
++        target_model_config=SimpleNamespace(hf_text_config=text),
++        draft_model_config=SimpleNamespace(
++            hf_config=draft_hf,
++            speculator_config_class=declared or (_DFLASH2 if dflash2 else _DFLASH),
++        ),
++    )
++
++
++def _resolve(spec, method):
++    """The config used to set up the draft, then the one that builds the
++    speculator (as SpeculativeConfig runs them)."""
++    spec.method = method
++    configured = sc.get_method_config_class(spec)
++    setup = sc._resolve_checkpoint_config_class(spec, configured)
++    spec.method = setup.base_method
++    return setup, sc.get_speculator_config_class(spec)
++
++
++@pytest.mark.parametrize("method", ["dflash", None])
++@pytest.mark.parametrize("text_model_type", ["inkling2_model", "inkling2_loop_text"])
++def test_inkling2_target_specializes_dflash2_drafts(text_model_type, method):
++    setup, speculator = _resolve(_spec(text_model_type), method)
++    assert setup is speculator is Inkling2DFlash2SpeculatorConfig
++
++
++@pytest.mark.parametrize("method", ["dflash", None])
++def test_other_drafts_and_targets_keep_their_speculator(method):
++    # A DFlash (v1) draft of an Inkling2 target, as before this config.
++    _, speculator = _resolve(_spec(dflash2=False), method)
++    assert speculator is DFlashSpeculatorConfig
++    spec = _spec(dflash2=False)
++    with mock.patch.object(
++        DFlashSpeculatorConfig, "adapt_draft_model_config"
++    ) as generic:
++        Inkling2DFlash2SpeculatorConfig.adapt_draft_model_config(spec)
++    generic.assert_called_once_with(spec)
++    # A DFlash2 draft of another target.
++    assert _resolve(_spec("qwen3"), method)[1] is DFlash2SpeculatorConfig
++    # Another DFlash-based speculator the draft declares.
++    spec = _spec(dflash2=False, declared=_LILICORR)
++    assert _resolve(spec, method)[1] is LiLiCorrSpeculatorConfig
++
++
++def test_no_draft_yet_keeps_the_generic_speculator():
++    # method="dflash" without a model: no draft config to inspect.
++    spec = _spec()
++    spec.draft_model_config = None
++    assert Inkling2DFlash2SpeculatorConfig.specialize(spec) is DFlashSpeculatorConfig
++
++
++def _adapt(spec):
++    with mock.patch.object(DFlash2SpeculatorConfig, "adapt_draft_model_config"):
++        Inkling2DFlash2SpeculatorConfig.adapt_draft_model_config(spec)
++    return spec
++
++
++def test_target_captures_the_draft_ids_without_the_dflash_shift():
++    # The generic DFlash resolver adds 1 to target_layer_ids; Inkling2
++    # captures the input of a visit, and its last id is the final-norm output.
++    spec = _adapt(_spec())
++    assert get_eagle3_aux_layers_from_config(spec) == (5, 23, 41, 48)
++    assert spec.num_speculative_tokens == 7
++
++
++def _reject(spec, match):
++    with pytest.raises(ValueError, match=match):
++        _adapt(spec)
++
++
++@pytest.mark.parametrize(
++    "ids", [(5, 23, 41, 47), (23, 5, 41, 48), (-1, 23, 41, 48), (48,)]
++)
++def test_rejects_ids_that_are_not_visits_then_the_final_norm(ids):
++    _reject(_spec(ids=ids), "target_layer_ids")
++
++
++def test_rejects_other_loop_passes():
++    spec = _spec()
++    spec.target_model_config.hf_text_config.num_loop_passes = 2
++    _reject(spec, "loop passes")
++
++
++@pytest.mark.parametrize(
++    "field,value", [("hidden_size", 4608), ("num_target_layers", 24)]
++)
++def test_rejects_drafts_trained_for_another_target(field, value):
++    spec = _spec()
++    setattr(spec.draft_model_config.hf_config, field, value)
++    _reject(spec, "another target")
++
++
++@pytest.mark.parametrize("num_spec", [4, 8])
++def test_rejects_drafts_other_than_the_block_holds(num_spec):
++    spec = _spec()
++    spec.num_speculative_tokens = num_spec
++    _reject(spec, "num_speculative_tokens = 7")
++
++
++def test_soft_cap_after_correction_caps_the_summed_scores(
++    dist_init, default_vllm_config
++):
++    torch.manual_seed(3)
++    batch, steps, top_k, rank, hidden_size, vocab = 2, 3, 4, 8, 16, 32
++    selector = CandidateSelector(
++        hidden_size=hidden_size,
++        vocab_size=vocab,
++        rank=rank,
++        top_k=top_k,
++        params_dtype=torch.float32,
++        prefix="candidate_selector",
++        post_softcap=5.0,
++    )
++    for p in (selector.predecessor_codebook, selector.successor_codebook):
++        p.data.normal_(0, 4)
++    selector.hidden_projection.weight.data.normal_(0, 4)
++    candidate_ids = torch.randint(vocab, (batch, steps, top_k))
++    unary = torch.randn(batch, steps, top_k) * 10
++    hidden = torch.randn(batch, steps, hidden_size)
++    anchors = torch.randint(vocab, (batch,))
++
++    actual = selector(candidate_ids, unary, hidden, anchors)
++    raw = _score_edges_reference(
++        selector.predecessor_codebook,
++        selector.successor_codebook,
++        candidate_ids,
++        unary,
++        selector.hidden_projection(hidden),
++        anchors,
++        top_k,
++    )
++    torch.testing.assert_close(actual, 5.0 * torch.tanh(raw / 5.0))
+diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
+index dba296ddfc..3f457a9302 100644
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -474,9 +474,13 @@ class CandidateSelector(nn.Module):
+         top_k: int,
+         params_dtype: torch.dtype,
+         prefix: str,
++        post_softcap: float | None = None,
+     ) -> None:
+         super().__init__()
+         self.top_k = top_k
++        # Soft cap on the summed unary and edge scores (selector_softcap_mode
++        # "after_correction"); None when the cap is on the unary logits alone.
++        self.post_softcap = post_softcap
+         self.predecessor_codebook = nn.Parameter(
+             torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
+         )
+@@ -501,7 +505,7 @@ class CandidateSelector(nn.Module):
+         anchor_token_ids: torch.Tensor,
+     ) -> torch.Tensor:
+         hidden = self.hidden_projection(hidden_states)
+-        return _score_edges(
++        scores = _score_edges(
+             self.predecessor_codebook,
+             self.successor_codebook,
+             candidate_ids,
+@@ -510,6 +514,9 @@ class CandidateSelector(nn.Module):
+             anchor_token_ids,
+             self.top_k,
+         )
++        if self.post_softcap is not None:
++            scores = torch.tanh(scores / self.post_softcap) * self.post_softcap
++        return scores
+ 
+ 
+ class DFlash2Qwen3Model(DFlashQwen3Model):
+@@ -531,6 +538,14 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
+         self.input_embedding_scale = float(
+             draft_config.get("input_embedding_scale", 1.0)
+         )
++        mode = draft_config.get("selector_softcap_mode", "before_correction")
++        if mode not in ("before_correction", "after_correction"):
++            raise ValueError(
++                f"Unknown DFlash2 selector_softcap_mode {mode!r}; expected "
++                "'before_correction' or 'after_correction'."
++            )
++        softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
++        softcap = softcap if softcap > 0 else None
+         # Without its own tag the selector shares the draft head's compile cache.
+         with set_model_tag("dflash2_candidate_selector"):
+             self.candidate_selector = CandidateSelector(
+@@ -540,6 +555,7 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
+                 top_k=int(draft_config["selector_top_k"]),
+                 params_dtype=vllm_config.model_config.dtype,
+                 prefix=maybe_prefix(prefix, "candidate_selector"),
++                post_softcap=softcap if mode == "after_correction" else None,
+             )
+ 
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+@@ -556,12 +572,17 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+         super().__init__(vllm_config=vllm_config, prefix=prefix)
+         draft_config = self.config.dflash_config
+         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
++        softcap = softcap if softcap > 0 else None
++        # The cap goes on the unary logits or, if the selector caps its summed
++        # scores, nowhere here (the cap is monotonic: the same top-k).
++        if self.model.candidate_selector.post_softcap is not None:
++            softcap = None
+         # Candidates index the selector codebooks, which have the draft's
+         # vocabulary; the target's vocabulary can be larger.
+         self.candidate_logits_processor = LogitsProcessor(
+             min(vllm_config.model_config.get_vocab_size(), self.config.vocab_size),
+             scale=float(draft_config.get("output_multiplier", 1.0)),
+-            soft_cap=softcap if softcap > 0 else None,
++            soft_cap=softcap,
+         )
+ 
+     def compute_candidates(
+diff --git a/vllm/models/inkling2/speculator_config.py b/vllm/models/inkling2/speculator_config.py
+index 938b2957a8..d2cdfc1b21 100644
+--- a/vllm/models/inkling2/speculator_config.py
++++ b/vllm/models/inkling2/speculator_config.py
+@@ -2,7 +2,13 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from typing import TYPE_CHECKING
+ 
++from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+ from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.speculator_config import (
++    SpeculatorConfig,
++    _get_draft_declared_config_class,
++)
+ 
+ if TYPE_CHECKING:
+     from vllm.config import SpeculativeConfig
+@@ -22,3 +28,75 @@ class Inkling2DSparkSpeculatorConfig(DSparkSpeculatorConfig):
+             spec.kv_cache_dtype = "auto"
+         elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
+             raise ValueError("Inkling2 DSpark requires BF16 draft KV")
++
++
++class Inkling2DFlash2SpeculatorConfig(DFlash2SpeculatorConfig):
++    """DFlash2 drafts of Inkling2 (e.g. incoai/Inkling-2-Mini-DFlash2); other
++    DFlash drafts keep the speculator they declare."""
++
++    @staticmethod
++    def _is_dflash2(spec: "SpeculativeConfig") -> bool:
++        draft = spec.draft_model_config
++        if draft is None:
++            return False
++        return "DFlash2DraftModel" in (
++            getattr(draft.hf_config, "architectures", None) or []
++        )
++
++    @classmethod
++    def specialize(cls, spec: "SpeculativeConfig") -> type[SpeculatorConfig]:
++        if cls._is_dflash2(spec):
++            return cls
++        # What the generic DFlash config resolves to without this one.
++        declared = _get_draft_declared_config_class(spec)
++        if declared is not None and issubclass(declared, DFlashSpeculatorConfig):
++            return declared
++        return DFlashSpeculatorConfig
++
++    @classmethod
++    def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
++        if not cls._is_dflash2(spec):
++            DFlashSpeculatorConfig.adapt_draft_model_config(spec)
++            return
++        super().adapt_draft_model_config(spec)
++        draft = spec.draft_model_config.hf_config
++        dflash_config = draft.dflash_config
++        text = spec.target_model_config.hf_text_config
++        loop = text.loop_config
++        if loop is not None and text.num_loop_passes != loop["num_passes"]:
++            raise ValueError(
++                "Inkling2 DFlash2 drafts read hidden states at fixed layer visits; "
++                f"serve them at the checkpoint's {loop['num_passes']} loop passes"
++            )
++        if (
++            draft.hidden_size != text.hidden_size
++            or getattr(draft, "num_target_layers", text.num_layer_visits)
++            != text.num_layer_visits
++        ):
++            raise ValueError(
++                "This DFlash2 draft was trained for another target: its "
++                "hidden_size or num_target_layers differs from Inkling2's "
++                f"({text.hidden_size}, {text.num_layer_visits} layer visits)"
++            )
++        features = list(dflash_config.get("target_layer_ids") or [])
++        if (
++            len(features) < 2
++            or features[0] < 0
++            or features != sorted(set(features))
++            or features[-1] != text.num_layer_visits
++        ):
++            raise ValueError(
++                "Inkling2 DFlash2 target_layer_ids must be sorted target layer "
++                "visits followed by num_layer_visits (the final-norm output)"
++            )
++        # The target captures the input of each listed visit and appends its
++        # final-norm output, which the last id names: no DFlash +1 shift.
++        draft.eagle_aux_hidden_state_layer_ids = features
++        num_spec = int(dflash_config["block_size"]) - 1
++        if spec.num_speculative_tokens is None:
++            spec.num_speculative_tokens = num_spec
++        elif spec.num_speculative_tokens != num_spec:
++            raise ValueError(
++                f"Inkling2 DFlash2 requires num_speculative_tokens = {num_spec} "
++                "(the draft's block_size - 1)"
++            )
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+index 0c117b61bc..f8f06c837a 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -215,6 +215,9 @@ class DFlash2Speculator(DFlashSpeculator):
+         super().__init__(vllm_config, device)
+         draft_config = self.draft_model_config.hf_config.dflash_config
+         self.top_k = int(draft_config[self._candidate_top_k_key])
++        # Candidates are target tokens; the draft's vocabulary may have padding.
++        target_vocab_size = vllm_config.model_config.get_vocab_size()
++        self.vocab_size = min(self.vocab_size, target_vocab_size)
+         self.candidate_sampler = CandidateSampler(
+             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
+         )
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator_config.py b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+index aa4314829e..8b9b684f61 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator_config.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+@@ -414,6 +414,16 @@ _CONFIG_BY_METHOD: dict[str, str] = {
+ # Combined checkpoints need a model-specific transform before the draft's
+ # architecture can be inspected. Keys use the target's text model type.
+ _CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
++    "dflash": {
++        # Inkling 2 Small's text config keeps the class's model type; Mini's
++        # checkpoint names its own.
++        "inkling2_model": (
++            "vllm.models.inkling2.speculator_config.Inkling2DFlash2SpeculatorConfig"
++        ),
++        "inkling2_loop_text": (
++            "vllm.models.inkling2.speculator_config.Inkling2DFlash2SpeculatorConfig"
++        ),
++    },
+     "dfly": {
+         "hy_v4": "vllm.models.hy_v4.dfly_config.HYV4DFlySpeculatorConfig",
+         "hy_v4_flash": (
+@@ -484,25 +494,31 @@ def get_method_config_class(spec_config: "SpeculativeConfig") -> type[Speculator
+     if method not in _CONFIG_BY_METHOD:
+         raise ValueError(f"Unsupported speculative method: '{method}'")
+     config_cls = resolve_obj_by_qualname(_CONFIG_BY_METHOD[method])
++    target_config_cls = _get_target_config_class(spec_config, method)
++    if target_config_cls is None:
++        return config_cls
++    if not (
++        isinstance(target_config_cls, type)
++        and issubclass(target_config_cls, SpeculatorConfig)
++        and issubclass(target_config_cls, config_cls)
++        and target_config_cls.base_method == method
++    ):
++        raise TypeError(
++            f"Target config {target_config_cls!r} must specialize method {method!r}"
++        )
++    return target_config_cls
++
++
++def _get_target_config_class(spec_config: "SpeculativeConfig", method: str) -> Any:
++    """The target family's config for `method`, if it has one."""
+     target_configs = _CONFIG_BY_TARGET_MODEL_TYPE.get(method)
+     if target_configs is None:
+-        return config_cls
+-    target = spec_config.target_model_config
+-    if target is not None:
+-        model_type = target.hf_text_config.model_type
+-        if qualname := target_configs.get(model_type):
+-            target_config_cls = resolve_obj_by_qualname(qualname)
+-            if not (
+-                isinstance(target_config_cls, type)
+-                and issubclass(target_config_cls, SpeculatorConfig)
+-                and issubclass(target_config_cls, config_cls)
+-                and target_config_cls.base_method == method
+-            ):
+-                raise TypeError(
+-                    f"Target config {qualname!r} must specialize method {method!r}"
+-                )
+-            return target_config_cls
+-    return config_cls
++        return None
++    target = getattr(spec_config, "target_model_config", None)
++    if target is None:
++        return None
++    qualname = target_configs.get(target.hf_text_config.model_type)
++    return None if qualname is None else resolve_obj_by_qualname(qualname)
+ 
+ 
+ def get_speculator_config_class(
+@@ -560,6 +576,15 @@ def _resolve_checkpoint_config_class(
+ 
+     if declared_cls is not None:
+         assert issubclass(declared_cls, DraftModelSpeculatorConfig)
++        # Detected from the draft: the target family may specialize it.
++        assert declared_cls.base_method is not None
++        target_cls = _get_target_config_class(spec_config, declared_cls.base_method)
++        if (
++            isinstance(target_cls, type)
++            and issubclass(target_cls, declared_cls)
++            and target_cls.base_method == declared_cls.base_method
++        ):
++            return target_cls
+         return declared_cls
+     for method in _CHECKPOINT_DETECTION_ORDER:
+         config_cls = resolve_obj_by_qualname(_CONFIG_BY_METHOD[method])
+-- 
+2.56.1
+

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A port of Inkling 2 Mini (upstream vLLM runs it on Ampere since #69165, but its checkpoint leaves little room for context on 24 GiB) to
 one RTX 3090 Ti (sm86, 24 GiB), plus a requantized checkpoint that fits. Three parts: a pinned
-vLLM with one patch, a model-preparation pipeline (`prepare/`), and a server with measured
+vLLM with two patches, a model-preparation pipeline (`prepare/`), and a server with measured
 defaults (`start.sh`). README.md has the numbers, NOTES.md the reasons behind every choice and
 the gotchas already met, FOLLOWUPS.md what comes next, by phase. Read NOTES.md
 before changing a design decision: most alternatives were already tried and measured.
@@ -14,8 +14,9 @@ before changing a design decision: most alternatives were already tried and meas
 ## The vLLM checkout and the patch (most important workflow)
 
 `vllm/` is not in git here. It is a clone of vllm-project/vllm at the commit in `patches/BASE`,
-with `patches/vllm-hyperinkling-sm86.patch` applied as **one commit** on branch
-`hyperinkling/sm86` (`scripts/setup-vllm.sh` recreates it). It is an editable install in
+with two commits on branch `hyperinkling/sm86`: `patches/vllm-71067-dflash2.patch` (our open PR
+#71067; drop it once merged) and, on top, the port as **one commit**,
+`patches/vllm-hyperinkling-sm86.patch` (`scripts/setup-vllm.sh` recreates it). It is an editable install in
 `venv/`, so Python/Triton edits under `vllm/` take effect on the next server start, no rebuild.
 
 All the real model code lives in `vllm/vllm/models/inkling2/nvidia/` (`model.py`, `loop.py`,
@@ -30,7 +31,7 @@ git format-patch -1 --stdout > ../patches/vllm-hyperinkling-sm86.patch
 The commit message is the authoritative list of what the port changes; keep it current.
 
 Key mechanisms of the port (spread across several files):
-- `patches/BASE` is the head of vLLM PR #71067 (Inkling 2 DFlash2 drafts) on main, which runs
+- `patches/BASE` is a commit of vLLM main, which runs
   Inkling 2 on SM80/86/89 (#69165) with a software FP8 KV (#70581). On top, sm8x takes
   the SM12x (consumer Blackwell) Triton path (`use_sm12x_path`, PDL compiled out: `ops/pdl.py`).
 - Routed experts: INT4 g128 asymmetric in AWQ layout (quant format `int4_awq`), GPTQ-calibrated,
@@ -42,8 +43,9 @@ Key mechanisms of the port (spread across several files):
   decode is ours (`_load_fp8_kv`, `ops/attention_sm90.py`): one byte per element into fp16
   as value·2⁻⁸, fp16 MMAs, the 2⁸ in the softmax scale / output (faster than upstream's
   pair decode with bf16 MMAs at several requests).
-- sconv conv-state cache: only each step's tail has real blocks (`SconvStateManager` in
-  `inkling/nvidia/sconv_swa_attn.py`); the conv skips stores into the null block.
+- sconv conv-state cache: only each step's tail has real blocks (vLLM's
+  `SparseSlidingWindowManager`, on while the prefix-cache retention interval is 0, the default);
+  the conv skips stores into the null block.
 - Loop controllers and sconv taps on Triton batched GEMVs (`ops/bgemv.py`).
 - Marlin rows in a fixed order per expert (`order_rows`, `HYPERINKLING_MOE_ORDER`): the same
   prefill alone gives the same numbers bit for bit (generation with DSpark does not repeat).
@@ -51,7 +53,7 @@ Key mechanisms of the port (spread across several files):
 - `HYPERINKLING_CAPTURE_DIR` enables the MoE input/routing capture hook used by GPTQ.
 - DFlash2 speculative decoding (the default, `SPEC=dflash2`, drafter in `DFLASH2_MODEL`):
   `Inkling2DFlash2SpeculatorConfig`/`Inkling2DFlash2Speculator` (`models/inkling2/speculator*.py`,
-  vllm#71067, BASE's head); on sm8x the draft's attention is
+  vllm#71067, its own patch); on sm8x the draft's attention is
   `BlockDraftImpl` (`dspark.py`, `block_decode_attention`, full CUDA graphs), the draft linears
   INT4, the lookup claims its point masses in DFlash2's sparse draft-logits cache.
 - DSpark speculative decoding (`SPEC=dspark`): the block drafter always drafts 7;
@@ -59,7 +61,7 @@ Key mechanisms of the port (spread across several files):
   decoding). Drafter layers and Markov fold INT4 (`ops/linear_w4.py`), base logits from the
   shared INT8 head, draft KV FP8 through a KV-write-only FlashAttention impl (`dspark.py`).
   Online verify length (`HYPERINKLING_SPEC_ADAPTIVE`, default 2,4,7):
-  `vllm/v1/spec_decode/dynamic/adaptive_k.py`. Context lookup drafts (`HYPERINKLING_LOOKUP`,
+  `vllm/v1/core/sched/adaptive_k.py`. Context lookup drafts (`HYPERINKLING_LOOKUP`,
   default on): `ops/lookup.py`.
 - KV pool sized from the memory free after warmup, less `KEEP_FREE_GB` (default 2 GiB, never
   below the measured activation peak) instead of vLLM's ~3.25 GiB margin
@@ -76,19 +78,19 @@ anything that compiles CUDA (nvcc 13.3 rejects Fedora 44's gcc 16); the scripts 
 Long-running work is pinned to CPUs 0-30 with `taskset`.
 
 ```bash
-scripts/setup-vllm.sh                 # recreate vllm/ from BASE + patch
+scripts/setup-vllm.sh                 # recreate vllm/ from BASE + patches
 scripts/build-vllm.sh                 # build into venv/ (sm86 only, ~30-60 min)
 ./start.sh                            # production server, port 8080; every knob is an env var
 PORT=18030 ./start.sh                 # test instance on another port
 PROFILE=<name> ./start.sh             # Nsight Systems; POST /start_profile, /stop_profile
 scripts/serve-try.sh <log> [args]     # short-context eager boot of the original checkpoint, :18030
 
-venv/bin/python -m pytest -q tests/                          # needs the GPU, except test_{auth,status_page,tool_grammar,json_whitespace,adaptive_k}.py
+venv/bin/python -m pytest -q tests/                          # needs the GPU, except test_{auth,status_page,tool_grammar,json_whitespace,adaptive_k,conv_state_cache}.py
 venv/bin/python -m pytest -q -s tests/test_bgemv.py -k <name>  # one test, with timings
 ruff check bench prepare tests scripts                        # lint: ruff 0.17.6 (as CI), rules in ruff.toml
 ```
 
-CI (`.github/workflows/checks.yml`, no GPU): the patch applies to BASE, ruff, shell syntax,
+CI (`.github/workflows/checks.yml`, no GPU): the patches apply to BASE, ruff, shell syntax,
 the wizard. Release side: `scripts/status_page.py` (+ `.html`, the dashboard `start.sh` runs), `scripts/wizard.py` (questions -> `.env`, from `docs/memory_matrix.tsv`),
 `Dockerfile` + `docker-compose.yml` + `scripts/build-image.sh` (vLLM's own Dockerfile on
 `./vllm`, sm86 only),
